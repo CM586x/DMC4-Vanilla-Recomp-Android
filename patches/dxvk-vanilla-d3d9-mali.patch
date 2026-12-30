@@ -1,0 +1,660 @@
+--- a/src/d3d9/d3d9.sym
++++ b/src/d3d9/d3d9.sym
+@@ -20,6 +20,13 @@
+     Direct3D9ForceHybridEnumeration;
+     Direct3DCreate9On12;
+     Direct3DCreate9On12Ex;
++    dxvk_host_wsi_set_callbacks;
++    dxvk_get_shader_stats;
++    dxvk_save_pipeline_cache;
++    dxvk_set_async_enabled;
++    dxvk_get_cs_tid;
++    dxvk_get_submit_tid;
++    dxvk_get_last_compile_info;
+ 
+   local:
+     *;
+--- a/src/d3d9/d3d9_format.cpp
++++ b/src/d3d9/d3d9_format.cpp
+@@ -1,6 +1,7 @@
+ #include "d3d9_format.h"
+ #include "d3d9_adapter.h"
+ #include "d3d9_names.h"
++#include <cstdio>
+ 
+ namespace dxvk {
+ 
+@@ -511,6 +512,29 @@
+     // Only Intel supports D24FS8 natively
+     m_d24fs8Support = isIntel;
+ 
++    // Mobile GPUs without HW textureCompressionBC (e.g. Mali-G57 / Mali-G615):
++    // remap DXT1-5 -> HW ASTC 4x4 (4x less VRAM & BW than RGBA8) and ATI1/ATI2 -> HW EAC R11/RG11.
++    VkPhysicalDeviceFeatures physFeats = {};
++    adapter->vki()->vkGetPhysicalDeviceFeatures(adapter->handle(), &physFeats);
++    m_bcSupport = physFeats.textureCompressionBC != VK_FALSE
++      && CheckImageFormatSupport(adapter, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT);
++    m_bcAstcRemap = !m_bcSupport
++      && physFeats.textureCompressionASTC_LDR != VK_FALSE
++      && CheckImageFormatSupport(adapter, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)
++      && CheckImageFormatSupport(adapter, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT);
++    m_bcEacRemap = !m_bcSupport
++      && physFeats.textureCompressionETC2 != VK_FALSE
++      && CheckImageFormatSupport(adapter, VK_FORMAT_EAC_R11_UNORM_BLOCK,    VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)
++      && CheckImageFormatSupport(adapter, VK_FORMAT_EAC_R11G11_UNORM_BLOCK, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT);
++    if (!m_bcSupport) {
++      Logger::info(str::format("D3D9: No HW BC compression -> DXT1-5 via ",
++        m_bcAstcRemap ? "HW ASTC 4x4" : "SW RGBA8", ", ATI1/2 via ",
++        m_bcEacRemap  ? "HW EAC"      : "SW R8/RG8"));
++      std::fprintf(stderr, "[vk-dxvk] d3d9 bcRemap astc4x4=%d eac=%d\n",
++        m_bcAstcRemap ? 1 : 0, m_bcEacRemap ? 1 : 0);
++      std::fflush(stderr);
++    }
++
+     if (!m_d24s8Support)
+       Logger::info("D3D9: VK_FORMAT_D24_UNORM_S8_UINT -> VK_FORMAT_D32_SFLOAT_S8_UINT");
+ 
+@@ -553,6 +577,21 @@
+     if (!m_d16s8Support && mapping.Format == VK_FORMAT_D16_UNORM_S8_UINT)
+       mapping.Format = m_d24s8Support ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
+ 
++    if (!m_bcSupport) {
++      if (Format == D3D9Format::DXT1 || Format == D3D9Format::DXT2 ||
++          Format == D3D9Format::DXT3 || Format == D3D9Format::DXT4 ||
++          Format == D3D9Format::DXT5) {
++        mapping.Format     = m_bcAstcRemap ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
++        mapping.FormatSrgb = m_bcAstcRemap ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK  : VK_FORMAT_R8G8B8A8_SRGB;
++      } else if (Format == D3D9Format::ATI1) {
++        mapping.Format     = m_bcEacRemap ? VK_FORMAT_EAC_R11_UNORM_BLOCK : VK_FORMAT_R8_UNORM;
++        mapping.FormatSrgb = VK_FORMAT_UNDEFINED;
++      } else if (Format == D3D9Format::ATI2) {
++        mapping.Format     = m_bcEacRemap ? VK_FORMAT_EAC_R11G11_UNORM_BLOCK : VK_FORMAT_R8G8_UNORM;
++        mapping.FormatSrgb = VK_FORMAT_UNDEFINED;
++      }
++    }
++
+     return mapping;
+   }
+ 
+--- a/src/d3d9/d3d9_format.h
++++ b/src/d3d9/d3d9_format.h
+@@ -244,6 +244,10 @@
+ 
+     bool m_d32flockableSupport;
+     bool m_d24fs8Support;
++
++    bool m_bcSupport;
++    bool m_bcAstcRemap;
++    bool m_bcEacRemap;
+   };
+ 
+   inline bool IsFourCCFormat(D3D9Format format) {
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -719,22 +719,32 @@
+             dxbc_spv::ir::SsaDef        ref,
+             dxbc_spv::ir::ScalarType    type,
+             dxbc_spv::ir::SsaDef        index) {
++      (void)name;
+       using namespace dxbc_spv;
+ 
+-      SpecFunction fn = {};
+-      fn.specId = byteOffset / 4u;
+-      fn.bitIndex = bitIndex + 8u * (byteOffset % 4u);
+-      fn.bitCount = bitCount;
+-      fn.isIndexed = bool(index);
+-      fn.type = type;
++      uint32_t specId = byteOffset / 4u;
++      uint32_t bitOff = bitIndex + 8u * (byteOffset % 4u);
+ 
+-      // Build function call op that the caller can add
+-      auto result = ir::Op::FunctionCall(type, getSpecConstantFunction(fn, name));
++      auto result = emitSpecConstant(specId);
+ 
+-      if (index)
+-        result.addOperand(index);
++      if (bitCount < 32u) {
++        auto bitIndexDef = m_builder.makeConstant(bitOff);
++        auto bitCountDef = m_builder.makeConstant(bitCount);
+ 
+-      return m_builder.addBefore(ref, std::move(result));
++        if (index) {
++          auto scaled = m_builder.addBefore(ref, ir::Op::IMul(ir::ScalarType::eU32, index, bitCountDef));
++          bitIndexDef = m_builder.addBefore(ref, ir::Op::IAdd(ir::ScalarType::eU32, bitIndexDef, scaled));
++        }
++
++        result = m_builder.addBefore(ref, ir::Op::UBitExtract(ir::ScalarType::eU32, result, bitIndexDef, bitCountDef));
++      }
++
++      if (type == ir::ScalarType::eBool)
++        result = m_builder.addBefore(ref, ir::Op::INe(ir::ScalarType::eBool, result, m_builder.makeConstant(0u)));
++      else if (type != ir::ScalarType::eU32)
++        result = m_builder.addBefore(ref, ir::Op::ConsumeAs(type, result));
++
++      return result;
+     }
+ 
+     dxbc_spv::ir::SsaDef loadAlphaTestArgs(dxbc_spv::ir::SsaDef ref) {
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -1049,14 +1049,16 @@
+     if (m_features.vk11.storagePushConstant16 && m_features.vk12.storagePushConstant8)
+       m_shaderOptions.flags.set(DxvkShaderCompileFlag::SupportsSubDwordPushData);
+ 
+-    // Older proprietary Qualcomm Adreno (7xx and earlier, e.g. 8s Gen 3 / Adreno 735) QGLC
+-    // compilers reject scalar-block-layout UBO structs, Private OpConstantNull / NonWritable,
++    // Proprietary mobile compilers (pre-Adreno-8xx QGLC and ARM Mali) can fail or crash
++    // on scalar-block-layout structured CBVs, Private OpConstantNull / NonWritable,
+     // PhysicalStorageBuffer64/Vulkan memory model edge cases, float-control execution modes,
+-    // and VS->FS varying vector-width mismatches with VK_ERROR_UNKNOWN (-13).
++    // and VS->FS varying vector-width mismatches.
+     bool isPreAdreno8xx = m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)
+       && std::strstr(m_properties.core.properties.deviceName, "Adreno (TM) 8") == nullptr;
++    bool isArmMali = m_adapter->matchesDriver(VK_DRIVER_ID_ARM_PROPRIETARY);
++    bool useConservativeMobileSpirv = isPreAdreno8xx || isArmMali;
+ 
+-    if (isPreAdreno8xx) {
++    if (useConservativeMobileSpirv) {
+       m_shaderOptions.flags.set(
+         DxvkShaderCompileFlag::ExactFragmentInputMatch,
+         DxvkShaderCompileFlag::FlatBufferLayouts);
+@@ -1122,8 +1124,8 @@
+      && !m_adapter->matchesDriver(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA))
+       m_shaderOptions.flags.set(DxvkShaderCompileFlag::LowerConstantArrays);
+ 
+-    // Set up float control feature flags (skip on pre-Adreno-8xx QGLC to avoid -13 compiler failures)
+-    if (!isPreAdreno8xx) {
++    // Set up float control feature flags (skip on conservative mobile compilers)
++    if (!useConservativeMobileSpirv) {
+       if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat16)
+         m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsSzInfNanPreserve16);
+       if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat32)
+@@ -1173,7 +1175,7 @@
+       m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::SupportsDescriptorHeap);
+ 
+     // Set up resource indexing flags
+-    if (!isPreAdreno8xx &&
++    if (!useConservativeMobileSpirv &&
+         m_features.core.features.shaderUniformBufferArrayDynamicIndexing &&
+         m_features.core.features.shaderSampledImageArrayDynamicIndexing &&
+         m_features.core.features.shaderStorageBufferArrayDynamicIndexing &&
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -589,7 +589,21 @@
+       m_featuresSupported.core.features.depthBounds = VK_FALSE;
+       m_featuresSupported.khrShaderFloatControls2.shaderFloatControls2 = VK_FALSE;
+       m_featuresSupported.vk12.shaderFloat16 = VK_FALSE;
++      m_featuresSupported.vk11.storagePushConstant16 = VK_FALSE;
++      m_featuresSupported.vk12.storagePushConstant8 = VK_FALSE;
++      m_featuresSupported.khrMaintenance5.maintenance5 = VK_FALSE;
+       m_featuresSupported.extGraphicsPipelineLibrary.graphicsPipelineLibrary = VK_FALSE;
++      m_featuresSupported.extExtendedDynamicState3.extendedDynamicState3AlphaToCoverageEnable = VK_FALSE;
++      m_featuresSupported.extExtendedDynamicState3.extendedDynamicState3DepthClipEnable = VK_FALSE;
++      m_featuresSupported.extExtendedDynamicState3.extendedDynamicState3RasterizationSamples = VK_FALSE;
++      m_featuresSupported.extExtendedDynamicState3.extendedDynamicState3SampleMask = VK_FALSE;
++      m_featuresSupported.extExtendedDynamicState3.extendedDynamicState3LineRasterizationMode = VK_FALSE;
++      m_featuresSupported.extExtendedDynamicState3.extendedDynamicState3SampleLocationsEnable = VK_FALSE;
++      m_featuresSupported.extAttachmentFeedbackLoopLayout.attachmentFeedbackLoopLayout = VK_FALSE;
++      m_featuresSupported.extDepthBiasControl.depthBiasControl = VK_FALSE;
++      m_featuresSupported.extDepthBiasControl.leastRepresentableValueForceUnormRepresentation = VK_FALSE;
++      m_featuresSupported.extDepthBiasControl.floatRepresentation = VK_FALSE;
++      m_featuresSupported.extDepthBiasControl.depthBiasExact = VK_FALSE;
+     }
+ 
+     // If we're running off a device without a sparse binding queue,
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -2,7 +2,18 @@
+ 
+ #include "../util/util_time.h"
+ 
++#include <cstdio>
++#include <cstring>
++#include <sstream>
+ #include "dxvk_device.h"
++
++namespace dxvk {
++  static thread_local char tl_lastCompileInfo[256] = { 0 };
++}
++
++extern "C" const char* dxvk_get_last_compile_info(void) {
++  return dxvk::tl_lastCompileInfo;
++}
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
+ 
+@@ -1474,17 +1485,40 @@
+     auto vk = m_device->vkd();
+     auto layout = m_layout.getLayout(DxvkPipelineLayoutType::Merged);
+ 
++    bool bakeSpec = m_device->getShaderCompileOptions().spirv.test(DxvkShaderSpirvFlag::ConservativeSpirv)
++                 && m_specConstantMask != 0u;
++    std::array<uint32_t, DxvkLimits::MaxNumSpecConstants> bakedSpec = { };
++    if (bakeSpec) {
++      for (uint32_t i = 0u; i < key.scState.scInfo.mapEntryCount; i++) {
++        uint32_t id = key.scState.scConstantMap[i].constantID;
++        if (id < bakedSpec.size())
++          bakedSpec[id] = key.scState.scConstantData[i];
++      }
++    }
++
+     DxvkShaderStageInfo stageInfo(m_device, layout);
+-    stageInfo.addStage(VK_SHADER_STAGE_VERTEX_BIT, getShaderCode(*m_shaders.vs, key.shState.vsInfo), &key.scState.scInfo);
++
++    auto addStage = [&] (VkShaderStageFlagBits stage, DxvkShader& shader, const DxvkShaderLinkage& baseLinkage) {
++      if (bakeSpec && shader.supportsBakedSpecConstants()) {
++        DxvkShaderLinkage bakedLink = baseLinkage;
++        bakedLink.hasBakedSpecConstants = true;
++        bakedLink.bakedSpecConstants = bakedSpec;
++        stageInfo.addStage(stage, getShaderCode(shader, bakedLink), nullptr);
++      } else {
++        stageInfo.addStage(stage, getShaderCode(shader, baseLinkage), &key.scState.scInfo);
++      }
++    };
++
++    addStage(VK_SHADER_STAGE_VERTEX_BIT, *m_shaders.vs, key.shState.vsInfo);
+ 
+     if (m_shaders.tcs)
+-      stageInfo.addStage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, getShaderCode(*m_shaders.tcs, key.shState.tcsInfo), &key.scState.scInfo);
++      addStage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, *m_shaders.tcs, key.shState.tcsInfo);
+     if (m_shaders.tes)
+-      stageInfo.addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, getShaderCode(*m_shaders.tes, key.shState.tesInfo), &key.scState.scInfo);
++      addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, *m_shaders.tes, key.shState.tesInfo);
+     if (m_shaders.gs)
+-      stageInfo.addStage(VK_SHADER_STAGE_GEOMETRY_BIT, getShaderCode(*m_shaders.gs, key.shState.gsInfo), &key.scState.scInfo);
++      addStage(VK_SHADER_STAGE_GEOMETRY_BIT, *m_shaders.gs, key.shState.gsInfo);
+     if (m_shaders.fs)
+-      stageInfo.addStage(VK_SHADER_STAGE_FRAGMENT_BIT, getShaderCode(*m_shaders.fs, key.shState.fsInfo), &key.scState.scInfo);
++      addStage(VK_SHADER_STAGE_FRAGMENT_BIT, *m_shaders.fs, key.shState.fsInfo);
+ 
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+ 
+@@ -1532,6 +1566,21 @@
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+     VkPipelineCache vkCache = m_manager ? m_manager->getPipelineCache() : VK_NULL_HANDLE;
++    std::snprintf(tl_lastCompileInfo, sizeof(tl_lastCompileInfo),
++      "name=%s stages=%u vs=%zuB fs=%zuB spec=%u baked=%d m5=%d viB=%u viA=%u col=%u dFmt=%u sFmt=%u cache=%d",
++      m_debugName.c_str(), info.stageCount,
++      stageInfo.getStageCount() > 0 ? stageInfo.getStageCode(0).size() : 0u,
++      stageInfo.getStageCount() > 1 ? stageInfo.getStageCode(1).size() : 0u,
++      bakeSpec ? 0u : key.scState.scInfo.mapEntryCount,
++      bakeSpec ? 1 : 0,
++      int(m_device->features().khrMaintenance5.maintenance5),
++      key.viState.viInfo.vertexBindingDescriptionCount,
++      key.viState.viInfo.vertexAttributeDescriptionCount,
++      key.foState.rtInfo.colorAttachmentCount,
++      uint32_t(key.foState.rtInfo.depthAttachmentFormat),
++      uint32_t(key.foState.rtInfo.stencilAttachmentFormat),
++      vkCache != VK_NULL_HANDLE ? 1 : 0);
++
+     VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), vkCache, 1, &info, nullptr, &pipeline);
+ 
+     if (vr != VK_SUCCESS && vkCache != VK_NULL_HANDLE) {
+@@ -1545,8 +1594,7 @@
+       }
+     }
+ 
+-    // Automatic rescue for mobile driver LLVM optimizer crashes (e.g. Qualcomm QGLC -13):
+-    // retry once with VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT.
++    // Automatic rescue for mobile driver LLVM optimizer failures: retry with DISABLE_OPTIMIZATION_BIT.
+     if (vr != VK_SUCCESS && !(flags.flags & VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT)) {
+       VkGraphicsPipelineCreateInfo retryInfo = info;
+       VkPipelineCreateFlags2CreateInfo retryFlags = flags;
+@@ -1572,6 +1620,8 @@
+       }
+     }
+ 
++    tl_lastCompileInfo[0] = '\0';
++
+     if (vr != VK_SUCCESS) {
+       std::stringstream spvDiag;
+       for (uint32_t s = 0; s < stageInfo.getStageCount(); s++) {
+@@ -1585,12 +1635,12 @@
+             uint32_t wc = w[idx] >> 16u;
+             uint32_t op = w[idx] & 0xffffu;
+             if (!wc || idx + wc > n) break;
+-            if (op == 17u) nCaps++;                                        // OpCapability
+-            else if (op == 10u) nExts++;                                   // OpExtension
+-            else if (op == 14u && wc >= 3) { addrModel = w[idx + 1]; memModel = w[idx + 2]; } // OpMemoryModel
+-            else if (op == 16u || op == 331u) nModes++;                    // OpExecutionMode(Id)
+-            else if (op == 46u) nNull++;                                   // OpConstantNull
+-            else if (op == 59u && wc >= 4) {                               // OpVariable
++            if (op == 17u) nCaps++;
++            else if (op == 10u) nExts++;
++            else if (op == 14u && wc >= 3) { addrModel = w[idx + 1]; memModel = w[idx + 2]; }
++            else if (op == 16u || op == 331u) nModes++;
++            else if (op == 46u) nNull++;
++            else if (op == 59u && wc >= 4) {
+               uint32_t sc = w[idx + 3];
+               if (sc == 6u) nPriv++;
+               else if (sc == 2u) nUbo++;
+--- a/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/dxvk_shader.h
+@@ -67,7 +67,7 @@
+     /// (works around strict proprietary mobile SPIR-V linkers).
+     ExactFragmentInputMatch     = 14u,
+     /// Use flat std140-aligned vec4 arrays for CBVs/buffers and 32-bit scratch
+-    /// instead of scalar-block-layout structs (works around Adreno QGLC -13 bugs).
++    /// instead of scalar-block-layout structs (works around mobile compiler bugs).
+     FlatBufferLayouts           = 15u,
+   };
+ 
+@@ -121,7 +121,7 @@
+     /// Whether descriptor heap is used as the binding model.
+     SupportsDescriptorHeap      = 21u,
+     /// Emit conservative SPIR-V (Logical/GLSL450 when possible, strip debug info,
+-    /// avoid Private OpConstantNull init & NonWritable) for proprietary Adreno QGLC.
++    /// avoid Private OpConstantNull init & NonWritable) for proprietary mobile compilers.
+     ConservativeSpirv           = 22u,
+   };
+ 
+@@ -214,6 +214,7 @@
+     bool fsFlatShading   = false;
+     bool sampleLocations = false;
+     bool semanticIo      = false;
++    bool hasBakedSpecConstants = false;
+ 
+     VkPrimitiveTopology inputTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+ 
+@@ -221,6 +222,7 @@
+     DxvkShaderIo prevStageOutputs = { };
+ 
+     std::array<VkComponentMapping, MaxNumRenderTargets> rtSwizzles = { };
++    std::array<uint32_t, DxvkLimits::MaxNumSpecConstants> bakedSpecConstants = { };
+ 
+     bool eq(const DxvkShaderLinkage& other) const;
+ 
+@@ -320,6 +322,13 @@
+     virtual void compile() = 0;
+ 
+     /**
++     * \brief Whether this shader supports baking specialization constants at IR level
++     */
++    virtual bool supportsBakedSpecConstants() const {
++      return false;
++    }
++
++    /**
+      * \brief Retrieves SPIR-V code for the given shader
+      *
+      * Creates the final shader binary with the given binding
+--- a/src/dxvk/dxvk_shader_ir.cpp
++++ b/src/dxvk/dxvk_shader_ir.cpp
+@@ -1,3 +1,6 @@
++#include <cstring>
++#include <unordered_map>
++#include <ir/ir_legalize.h>
+ #include <ir/ir_serialize.h>
+ 
+ #include <spirv/spirv_builder.h>
+@@ -2084,6 +2087,207 @@
+         ioPass.enableSampleInterpolation();
+     }
+ 
++    // Bake specialization constants into IR, dead-code-eliminate unreachable D3D9
++    // branches (isNull / isDepth / fetch4 / fog / alphaTest / clipPlanes), and inline
++    // resulting branchless helper functions directly into main() for mobile compilers.
++    if (linkage && linkage->hasBakedSpecConstants) {
++      using namespace dxbc_spv::ir;
++
++      // 1. Replace every OpCode::eDclSpecConstant with its compile-time constant value
++      small_vector<SsaDef, 16u> specDefs;
++      for (auto iter = irBuilder.getDeclarations().first;
++                iter != irBuilder.getDeclarations().second; iter++) {
++        if (iter->getOpCode() == OpCode::eDclSpecConstant)
++          specDefs.push_back(iter->getDef());
++      }
++
++      for (auto specDef : specDefs) {
++        const auto& specOp = irBuilder.getOp(specDef);
++        uint32_t litIdx = specOp.getFirstLiteralOperandIndex();
++        uint32_t specId = uint32_t(specOp.getOperand(litIdx));
++        uint32_t rawVal = specId < linkage->bakedSpecConstants.size()
++          ? linkage->bakedSpecConstants[specId]
++          : uint32_t(specOp.getOperand(litIdx + 1u));
++
++        SsaDef constDef = { };
++        switch (specOp.getType().getBaseType(0u).getBaseType()) {
++          case ScalarType::eBool: constDef = irBuilder.makeConstant(rawVal != 0u); break;
++          case ScalarType::eI32:  constDef = irBuilder.makeConstant(int32_t(rawVal)); break;
++          case ScalarType::eU32:  constDef = irBuilder.makeConstant(uint32_t(rawVal)); break;
++          case ScalarType::eF32:  {
++            float fv = 0.0f;
++            std::memcpy(&fv, &rawVal, sizeof(fv));
++            constDef = irBuilder.makeConstant(fv);
++          } break;
++          default: break;
++        }
++        if (!constDef)
++          continue;
++
++        small_vector<SsaDef, 64u> uses;
++        irBuilder.getUses(specDef, uses);
++        for (auto u : uses) {
++          auto useOp = irBuilder.getOp(u);
++          if (useOp.isDeclarative()) {
++            irBuilder.remove(u);
++          } else {
++            for (uint32_t i = 0u; i < useOp.getFirstLiteralOperandIndex(); i++) {
++              if (SsaDef(useOp.getOperand(i)) == specDef)
++                useOp.setOperand(i, constDef);
++            }
++            irBuilder.rewriteOp(u, std::move(useOp));
++          }
++        }
++        irBuilder.remove(specDef);
++      }
++
++      auto inlineSingleBlockHelpers = [&]() -> bool {
++        bool inlinedAny = false;
++        small_vector<SsaDef, 32u> funcs;
++        for (auto iter = irBuilder.getCode().first; iter != irBuilder.end(); ++iter) {
++          if (iter->getOpCode() == OpCode::eFunction) {
++            bool isEntry = false;
++            auto [ua, ub] = irBuilder.getUses(iter->getDef());
++            for (auto u = ua; u != ub; ++u) {
++              if (u->getOpCode() == OpCode::eEntryPoint) { isEntry = true; break; }
++            }
++            if (!isEntry)
++              funcs.push_back(iter->getDef());
++          }
++        }
++
++        for (auto fnDef : funcs) {
++          auto iter = irBuilder.iter(fnDef);
++          ++iter;
++          if (iter == irBuilder.end() || iter->getOpCode() != OpCode::eLabel)
++            continue;
++          ++iter;
++
++          small_vector<SsaDef, 64u> bodyOps;
++          SsaDef retDef = { };
++          bool canInline = true;
++
++          while (iter != irBuilder.end() && iter->getOpCode() != OpCode::eFunctionEnd) {
++            auto oc = iter->getOpCode();
++            if (oc == OpCode::eReturn) {
++              if (retDef) { canInline = false; break; }
++              retDef = iter->getDef();
++            } else if (retDef ||
++                       oc == OpCode::eLabel || oc == OpCode::eBranch ||
++                       oc == OpCode::eBranchConditional || oc == OpCode::eSwitch ||
++                       oc == OpCode::ePhi || oc == OpCode::eFunctionCall ||
++                       oc == OpCode::eTmpLoad || oc == OpCode::eTmpStore ||
++                       oc == OpCode::eUnreachable) {
++              canInline = false;
++              break;
++            } else {
++              bodyOps.push_back(iter->getDef());
++            }
++            ++iter;
++          }
++          if (!canInline || !retDef || iter == irBuilder.end())
++            continue;
++
++          small_vector<SsaDef, 32u> calls;
++          { auto [ua, ub] = irBuilder.getUses(fnDef);
++            for (auto u = ua; u != ub; ++u) {
++              if (u->getOpCode() == OpCode::eFunctionCall)
++                calls.push_back(u->getDef());
++            }
++          }
++          if (calls.empty())
++            continue;
++
++          const auto fnOp = irBuilder.getOp(fnDef);
++          small_vector<SsaDef, 8u> fnParams;
++          for (uint32_t i = 0u; i < fnOp.getFirstLiteralOperandIndex(); i++)
++            fnParams.push_back(SsaDef(fnOp.getOperand(i)));
++
++          for (auto callDef : calls) {
++            const auto callOp = irBuilder.getOp(callDef);
++            std::unordered_map<SsaDef, SsaDef> defMap;
++
++            for (auto bDef : bodyOps) {
++              auto bOp = irBuilder.getOp(bDef);
++              if (bOp.getOpCode() == OpCode::eParamLoad) {
++                SsaDef paramDef = SsaDef(bOp.getOperand(1u));
++                for (uint32_t pi = 0u; pi < fnParams.size(); pi++) {
++                  if (fnParams[pi] == paramDef) {
++                    defMap[bDef] = SsaDef(callOp.getOperand(1u + pi));
++                    break;
++                  }
++                }
++              } else {
++                for (uint32_t oi = 0u; oi < bOp.getFirstLiteralOperandIndex(); oi++) {
++                  SsaDef oldArg = SsaDef(bOp.getOperand(oi));
++                  auto it = defMap.find(oldArg);
++                  if (it != defMap.end())
++                    bOp.setOperand(oi, it->second);
++                }
++                SsaDef cloned = irBuilder.addBefore(callDef, std::move(bOp));
++                defMap[bDef] = cloned;
++              }
++            }
++
++            const auto retOp = irBuilder.getOp(retDef);
++            if (!callOp.getType().isVoidType() && retOp.getFirstLiteralOperandIndex() > 0u) {
++              SsaDef retVal = SsaDef(retOp.getOperand(0u));
++              auto it = defMap.find(retVal);
++              if (it != defMap.end())
++                retVal = it->second;
++
++              small_vector<SsaDef, 32u> cUses;
++              irBuilder.getUses(callDef, cUses);
++              for (auto cu : cUses) {
++                auto cuOp = irBuilder.getOp(cu);
++                if (cuOp.isDeclarative()) {
++                  irBuilder.remove(cu);
++                } else {
++                  for (uint32_t oi = 0u; oi < cuOp.getFirstLiteralOperandIndex(); oi++) {
++                    if (SsaDef(cuOp.getOperand(oi)) == callDef)
++                      cuOp.setOperand(oi, retVal);
++                  }
++                  irBuilder.rewriteOp(cu, std::move(cuOp));
++                }
++              }
++              irBuilder.remove(callDef);
++            } else {
++              small_vector<SsaDef, 8u> cUses;
++              irBuilder.getUses(callDef, cUses);
++              for (auto cu : cUses)
++                irBuilder.remove(cu);
++              irBuilder.remove(callDef);
++            }
++            inlinedAny = true;
++          }
++        }
++        return inlinedAny;
++      };
++
++      // 2. Fold constants, delete unreachable branches & dead switches, and inline
++      //    resulting single-block helper functions until convergence.
++      ArithmeticPass::Options arithOpts = { };
++      arithOpts.lowerDot = true;
++      arithOpts.lowerSinCos = m_info.options.flags.test(DxvkShaderCompileFlag::LowerSinCos);
++      arithOpts.lowerMsad = true;
++      arithOpts.lowerUdiv = true;
++      arithOpts.lowerF32toF16 = m_info.options.flags.test(DxvkShaderCompileFlag::LowerF32toF16);
++      arithOpts.lowerConvertFtoI = m_info.options.flags.test(DxvkShaderCompileFlag::LowerFtoI);
++
++      for (int round = 0; round < 8; round++) {
++        bool progress = false;
++        progress |= ArithmeticPass::runPass(irBuilder, arithOpts);
++        progress |= CleanupControlFlowPass::runPass(irBuilder);
++        progress |= SsaConstructionPass::runResolveTrivialPhiPass(irBuilder);
++        progress |= inlineSingleBlockHelpers();
++        RemoveUnusedPass::runPass(irBuilder);
++        if (!progress)
++          break;
++      }
++      CleanupControlFlowPass::runPass(irBuilder);
++      RemoveUnusedPass::runPass(irBuilder);
++    }
++
+     // Set up SPIR-V options. Only enable float controls if a sufficient subset
+     // of features is supported; this avoids running into performance issues on
+     // Nvidia where just enabling RTE on FP32 causes a ~20% performance drop.
+--- a/src/dxvk/dxvk_shader_ir.h
++++ b/src/dxvk/dxvk_shader_ir.h
+@@ -143,6 +143,10 @@
+      */
+     void compile();
+ 
++    bool supportsBakedSpecConstants() const override {
++      return true;
++    }
++
+     /**
+      * \brief Patches code using given info
+      *
+--- a/subprojects/dxbc-spirv/ir/passes/ir_pass_cfg_cleanup.cpp
++++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_cfg_cleanup.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include "ir_pass_cfg_cleanup.h"
+ 
+ #include "../ir_utils.h"
+@@ -68,6 +69,41 @@
+ 
+   const auto& mergeBlock = m_builder.getOpForOperand(construct, 0u);
+ 
++  /* Fold switch with a constant selector directly to the matching branch target */
++  const auto& selectorOp = m_builder.getOpForOperand(*op, 0u);
++
++  if (selectorOp.isConstant()) {
++    uint64_t selVal = uint64_t(selectorOp.getOperand(0u));
++    SsaDef target = m_builder.getOpForOperand(*op, 1u).getDef();
++
++    util::small_vector<SsaDef, 16u> oldTargets;
++    oldTargets.push_back(target);
++
++    for (uint32_t i = 2u; i < op->getOperandCount(); i += 2u) {
++      const auto& caseValue = m_builder.getOpForOperand(*op, i);
++      SsaDef caseBlock = m_builder.getOpForOperand(*op, i + 1u).getDef();
++      oldTargets.push_back(caseBlock);
++
++      if (caseValue.isConstant() && uint64_t(caseValue.getOperand(0u)) == selVal)
++        target = caseBlock;
++    }
++
++    m_builder.rewriteOp(op->getDef(), Op::Branch(target));
++    m_builder.rewriteOp(construct.getDef(), Op::Label());
++
++    if (target != mergeBlock.getDef())
++      rewriteBlockInPhiUsesInBlock(m_builder, mergeBlock.getDef(), construct.getDef(), SsaDef());
++
++    for (auto blk : oldTargets) {
++      if (blk != target && blk != mergeBlock.getDef() && !isBlockUsed(blk)) {
++        if (std::find(m_unusedBlocks.begin(), m_unusedBlocks.end(), blk) == m_unusedBlocks.end())
++          m_unusedBlocks.push_back(blk);
++      }
++    }
++
++    return std::make_pair(true, op);
++  }
++
+   /* Eliminate cases that only branch to another case and are not used in any
+    * phi operands, and deduplicate cases that branch to the merge block.*/
+   SsaDef mergeCase = { };

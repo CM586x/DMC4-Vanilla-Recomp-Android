@@ -1,0 +1,687 @@
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/include/native/wsi/native_host.h /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/include/native/wsi/native_host.h
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/include/native/wsi/native_host.h	1970-01-01 08:00:00.000000000 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/include/native/wsi/native_host.h	2026-12-29 04:44:31.283739814 +0800
+@@ -0,0 +1,31 @@
++// "Host" WSI for DXVK native: the embedding application owns its windows and hands DXVK a CAMetalLayer per HWND.
++// HWNDs are opaque handles chosen by the application. Select with DXVK_WSI_DRIVER=Host and register the callbacks
++// before the first Direct3DCreate9 / CreateDXGIFactory call.
++#pragma once
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct DxvkHostWsiCallbacks {
++    uint32_t version;   // 1
++    // client area size in pixels (the swap chain size when the game doesn't say)
++    void  (*get_window_size)(void *hwnd, uint32_t *width, uint32_t *height);
++    // the game resized its window (windowed mode); width/height in pixels
++    void  (*resize_window)(void *hwnd, uint32_t width, uint32_t height);
++    // the CAMetalLayer backing the window, for VK_EXT_metal_surface
++    void *(*get_metal_layer)(void *hwnd);
++    int   (*is_window)(void *hwnd);
++    int   (*is_minimized)(void *hwnd);
++    // the display: size in pixels and refresh rate in mHz
++    void  (*get_display)(uint32_t *width, uint32_t *height, uint32_t *refresh_mhz);
++    // fullscreen on/off for the window (a borderless desktop-sized window is fine)
++    int   (*set_fullscreen)(void *hwnd, int fullscreen);
++} DxvkHostWsiCallbacks;
++
++void dxvk_host_wsi_set_callbacks(const DxvkHostWsiCallbacks *callbacks);
++
++#ifdef __cplusplus
++}
++#endif
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/meson.build /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/meson.build
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/meson.build	2026-12-14 05:49:11.679191800 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/meson.build	2026-12-29 04:44:57.777280945 +0800
+@@ -138,7 +138,11 @@
+     endif
+     dxvk_version += [ padded ]
+   endforeach
+-  dxvk_so_version = {'version': dxvk_abi_version + '.' + dxvk_version[0] + dxvk_version[1] + dxvk_version[2]}
++  if platform == 'android'
++    dxvk_so_version = {}
++  else
++    dxvk_so_version = {'version': dxvk_abi_version + '.' + dxvk_version[0] + dxvk_version[1] + dxvk_version[2]}
++  endif
+ 
+   wrc           = find_program('touch')
+   wrc_generator = generator(wrc, output : [ '@BASENAME@_ignored.h' ], arguments : [ '@OUTPUT@' ] )
+@@ -161,7 +165,11 @@
+   if lib_glfw.found()
+     compiler_args += ['-DDXVK_WSI_GLFW']
+   endif
+-  if (not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
++  if platform in ['darwin', 'android']
++    # the embedding app provides windows and CAMetalLayers / ANativeWindows (include/native/wsi/native_host.h)
++    compiler_args += ['-DDXVK_WSI_HOST']
++  endif
++  if (platform not in ['darwin', 'android'] and not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
+     error('SDL3, SDL2, or GLFW are required to build dxvk-native')
+   endif
+   
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/d3d11/d3d11.sym /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/d3d11/d3d11.sym
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/d3d11/d3d11.sym	2026-12-14 05:49:11.681211515 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/d3d11/d3d11.sym	2026-12-29 06:10:48.193429828 +0800
+@@ -4,6 +4,10 @@
+     D3D11CreateDevice;
+     D3D11CreateDeviceAndSwapChain;
+     D3D11On12CreateDevice;
++    dxvk_host_wsi_set_callbacks;
++    dxvk_get_shader_stats;
++    dxvk_save_pipeline_cache;
++    dxvk_set_async_enabled;
+ 
+   local:
+     *;
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/d3d9/meson.build /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/d3d9/meson.build
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/d3d9/meson.build	2026-12-14 05:49:11.691176204 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/d3d9/meson.build	2026-12-29 04:44:31.284919652 +0800
+@@ -55,7 +55,7 @@
+ d3d9_ld_args      = []
+ d3d9_link_depends = []
+ 
+-if platform != 'windows'
++if platform != 'windows' and platform != 'darwin'   # ld64 has no --version-script
+   d3d9_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d9.sym') ]
+   d3d9_link_depends += files('d3d9.sym')
+ endif
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxgi/dxgi.sym /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxgi/dxgi.sym
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxgi/dxgi.sym	2026-12-14 05:49:11.694255259 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxgi/dxgi.sym	2026-12-29 04:45:24.049279677 +0800
+@@ -5,6 +5,7 @@
+     CreateDXGIFactory;
+     DXGIDeclareAdapterRemovalSupport;
+     DXGIGetDebugInterface1;
++    dxvk_host_wsi_set_callbacks;
+ 
+   local:
+     *;
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_graphics.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_graphics.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_graphics.cpp	2026-12-14 05:49:11.699176201 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_graphics.cpp	2026-12-29 06:10:48.113429841 +0800
+@@ -1100,6 +1100,17 @@
+         // Keep pipeline object locked, at worst we're going to stall
+         // a state cache worker and the current thread needs priority.
+         bool canCreateBasePipeline = this->canCreateBasePipeline(state);
++
++        // Async compilation path for mobile GPUs without VK_EXT_graphics_pipeline_library:
++        // avoid blocking the CS thread for 50-400ms on first encounter of a new pipeline.
++        if (!canCreateBasePipeline && DxvkPipelineManager::isAsyncEnabled()) {
++          instance = m_pipelines.add(state, VK_NULL_HANDLE, VK_NULL_HANDLE, computeAttachmentMask(state));
++          m_stats->numGraphicsPipelines += 1;
++          lock.unlock();
++          m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::High);
++          return DxvkGraphicsPipelineHandle();
++        }
++
+         instance = this->createInstance(state, canCreateBasePipeline);
+ 
+         // Unlock here since we may dispatch the pipeline to a worker,
+@@ -1497,13 +1508,17 @@
+       flags.pNext = std::exchange(info.pNext, &flags);
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
++    VkPipelineCache vkCache = m_manager ? m_manager->getPipelineCache() : VK_NULL_HANDLE;
++    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), vkCache, 1, &info, nullptr, &pipeline);
+ 
+     if (vr != VK_SUCCESS) {
+       Logger::err(str::format("DxvkGraphicsPipeline: Failed to compile pipeline: ", vr));
+       return std::make_pair(vr, VK_NULL_HANDLE);
+     }
+ 
++    if (m_manager)
++      m_manager->notifyPipelineCompiled();
++
+     return std::make_pair(vr, pipeline);
+   }
+   
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.cpp	2026-12-14 05:49:11.699176201 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.cpp	2026-12-29 06:10:48.041429851 +0800
+@@ -1,9 +1,16 @@
+ #include <optional>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_pipemanager.h"
+ 
+ namespace dxvk {
++
++  static std::atomic<bool> g_dxvkAsyncEnabled = { true };
++  static dxvk::mutex g_activePipeMgrMutex;
++  static DxvkPipelineManager* g_activePipeMgr = nullptr;
+   
+   DxvkPipelineWorkers::DxvkPipelineWorkers(
+           DxvkDevice*                     device)
+@@ -180,6 +187,45 @@
+     Logger::info(str::format("Graphics pipeline libraries ",
+       (m_device->canUseGraphicsPipelineLibrary() ? "supported" : "not supported")));
+ 
++    // Initialize persistent on-disk VkPipelineCache (huge speedup on Adreno without GPL)
++    {
++      std::string dir = env::getEnvVar("DXVK_SHADER_CACHE_PATH");
++      if (!dir.empty())
++        m_vkCachePath = dir + "/vk_pipeline_cache.bin";
++
++      std::vector<uint8_t> initData;
++      if (!m_vkCachePath.empty()) {
++        std::ifstream f(m_vkCachePath, std::ios::binary | std::ios::ate);
++        if (f.is_open()) {
++          auto sz = f.tellg();
++          if (sz > 0 && sz < (128ll << 20)) {
++            initData.resize(size_t(sz));
++            f.seekg(0, std::ios::beg);
++            if (!f.read(reinterpret_cast<char*>(initData.data()), sz))
++              initData.clear();
++          }
++        }
++      }
++
++      VkPipelineCacheCreateInfo cacheInfo = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++      cacheInfo.initialDataSize = initData.size();
++      cacheInfo.pInitialData    = initData.empty() ? nullptr : initData.data();
++
++      auto vk = m_device->vkd();
++      if (vk->vkCreatePipelineCache(vk->device(), &cacheInfo, nullptr, &m_vkPipelineCache) != VK_SUCCESS) {
++        // Retry empty if driver rejected stale cache blob (e.g. after OS/driver update)
++        cacheInfo.initialDataSize = 0;
++        cacheInfo.pInitialData    = nullptr;
++        vk->vkCreatePipelineCache(vk->device(), &cacheInfo, nullptr, &m_vkPipelineCache);
++      }
++      Logger::info(str::format("VkPipelineCache initialized (loaded ", initData.size(), " bytes)"));
++    }
++
++    {
++      std::lock_guard<dxvk::mutex> lock(g_activePipeMgrMutex);
++      g_activePipeMgr = this;
++    }
++
+     if (!m_device->canUseDescriptorHeap())
+       m_specLayout = createSpecDataSetLayout();
+ 
+@@ -188,11 +234,63 @@
+   
+   
+   DxvkPipelineManager::~DxvkPipelineManager() {
++    {
++      std::lock_guard<dxvk::mutex> lock(g_activePipeMgrMutex);
++      if (g_activePipeMgr == this)
++        g_activePipeMgr = nullptr;
++    }
++
++    savePipelineCache(true);
++
+     auto vk = m_device->vkd();
+ 
++    if (m_vkPipelineCache != VK_NULL_HANDLE)
++      vk->vkDestroyPipelineCache(vk->device(), m_vkPipelineCache, nullptr);
++
+     if (!m_device->canUseDescriptorHeap())
+       vk->vkDestroyDescriptorSetLayout(vk->device(), m_specLayout, nullptr);
+   }
++
++
++  bool DxvkPipelineManager::isAsyncEnabled() {
++    return g_dxvkAsyncEnabled.load(std::memory_order_relaxed);
++  }
++
++
++  void DxvkPipelineManager::setAsyncEnabled(bool enabled) {
++    g_dxvkAsyncEnabled.store(enabled, std::memory_order_relaxed);
++  }
++
++
++  void DxvkPipelineManager::savePipelineCache(bool force) {
++    if (m_vkPipelineCache == VK_NULL_HANDLE || m_vkCachePath.empty())
++      return;
++
++    std::lock_guard<dxvk::mutex> lock(m_vkCacheMutex);
++    uint32_t cur = m_compiledPipelines.load(std::memory_order_relaxed);
++    if (!force && cur <= m_savedPipelines)
++      return;
++
++    auto vk = m_device->vkd();
++    size_t dataSize = 0;
++    if (vk->vkGetPipelineCacheData(vk->device(), m_vkPipelineCache, &dataSize, nullptr) != VK_SUCCESS || dataSize == 0)
++      return;
++
++    std::vector<uint8_t> data(dataSize);
++    if (vk->vkGetPipelineCacheData(vk->device(), m_vkPipelineCache, &dataSize, data.data()) != VK_SUCCESS || dataSize == 0)
++      return;
++
++    std::string tmpPath = m_vkCachePath + ".tmp";
++    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
++    if (out.is_open()) {
++      out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(dataSize));
++      out.close();
++      if (out) {
++        std::rename(tmpPath.c_str(), m_vkCachePath.c_str());
++        m_savedPipelines = cur;
++      }
++    }
++  }
+   
+   
+   DxvkComputePipeline* DxvkPipelineManager::createComputePipeline(
+@@ -446,3 +544,31 @@
+   }
+ 
+ }
++
++extern "C" {
++
++void dxvk_get_shader_stats(uint32_t* completed, uint32_t* total, uint32_t* compiled) {
++  std::lock_guard<dxvk::mutex> lock(dxvk::g_activePipeMgrMutex);
++  if (dxvk::g_activePipeMgr) {
++    auto st = dxvk::g_activePipeMgr->getWorkerStats();
++    if (completed) *completed = uint32_t(st.tasksCompleted);
++    if (total)     *total     = uint32_t(st.tasksTotal);
++    if (compiled)  *compiled  = dxvk::g_activePipeMgr->getCompiledPipelineCount();
++  } else {
++    if (completed) *completed = 0;
++    if (total)     *total     = 0;
++    if (compiled)  *compiled  = 0;
++  }
++}
++
++void dxvk_save_pipeline_cache(void) {
++  std::lock_guard<dxvk::mutex> lock(dxvk::g_activePipeMgrMutex);
++  if (dxvk::g_activePipeMgr)
++    dxvk::g_activePipeMgr->savePipelineCache(false);
++}
++
++void dxvk_set_async_enabled(int enabled) {
++  dxvk::DxvkPipelineManager::setAsyncEnabled(enabled != 0);
++}
++
++}
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.h /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.h
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.h	2026-12-14 05:49:11.699176201 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_pipemanager.h	2026-12-29 06:10:47.945429863 +0800
+@@ -288,6 +288,26 @@
+      * \brief Stops async compiler threads
+      */
+     void stopWorkerThreads();
++
++    /**
++     * \brief Persistent Vulkan pipeline cache for devices without GPL
++     */
++    VkPipelineCache getPipelineCache() const {
++      return m_vkPipelineCache;
++    }
++
++    void notifyPipelineCompiled() {
++      m_compiledPipelines.fetch_add(1u, std::memory_order_relaxed);
++    }
++
++    uint32_t getCompiledPipelineCount() const {
++      return m_compiledPipelines.load(std::memory_order_relaxed);
++    }
++
++    void savePipelineCache(bool force = false);
++
++    static bool isAsyncEnabled();
++    static void setAsyncEnabled(bool enabled);
+     
+   private:
+     
+@@ -295,6 +315,12 @@
+     DxvkPipelineWorkers       m_workers;
+     DxvkPipelineStats         m_stats;
+ 
++    VkPipelineCache           m_vkPipelineCache = VK_NULL_HANDLE;
++    std::string               m_vkCachePath;
++    std::atomic<uint32_t>     m_compiledPipelines = { 0u };
++    uint32_t                  m_savedPipelines = 0u;
++    dxvk::mutex               m_vkCacheMutex;
++
+     VkDescriptorSetLayout     m_specLayout = VK_NULL_HANDLE;
+ 
+     dxvk::mutex               m_layoutMutex;
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_presenter.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_presenter.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/dxvk/dxvk_presenter.cpp	2026-12-14 05:49:11.699176201 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/dxvk/dxvk_presenter.cpp	2026-12-29 05:25:07.501868514 +0800
+@@ -108,6 +108,13 @@
+         sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+     }
+ 
++#if defined(__ANDROID__)
++    // Android landscape surfaces return VK_SUBOPTIMAL_KHR when preTransform != currentTransform;
++    // SurfaceFlinger handles rotation natively, so recreating the swapchain every frame is wasteful.
++    if (m_acquireStatus == VK_SUBOPTIMAL_KHR)
++      m_acquireStatus = VK_SUCCESS;
++#endif
++
+     // This is a normal occurence, but may be useful for
+     // debugging purposes in case WSI goes wrong somehow.
+     if (m_acquireStatus != VK_SUCCESS && m_swapchain)
+@@ -275,6 +282,11 @@
+     // There is no guarantee that suboptimal state is returned by both functions.
+     std::lock_guard lock(m_surfaceMutex);
+ 
++#if defined(__ANDROID__)
++    if (status == VK_SUBOPTIMAL_KHR)
++      status = VK_SUCCESS;
++#endif
++
+     if (status != VK_SUCCESS) {
+       Logger::info(str::format("Presenter: Got ", status, ", recreating swapchain"));
+ 
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/util/util_env.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/util/util_env.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/util/util_env.cpp	2026-12-14 05:49:11.710855847 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/util/util_env.cpp	2026-12-29 04:44:31.285585115 +0800
+@@ -10,6 +10,9 @@
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+ #include <limits.h>
++#elif defined(__APPLE__)
++#include <mach-o/dyld.h>
++#include <limits.h>
+ #endif
+ 
+ #include "util_env.h"
+@@ -102,6 +105,12 @@
+     size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
+ 
+     return std::string(exePath.begin(), exePath.begin() + count);
++#elif defined(__APPLE__)
++    char exePath[PATH_MAX] = {};
++    uint32_t size = PATH_MAX;
++    if (_NSGetExecutablePath(exePath, &size) != 0)
++      return "";
++    return std::string(exePath);
+ #elif defined(__FreeBSD__)
+     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, getpid()};
+     char exePath[PATH_MAX] = {};
+@@ -136,8 +145,12 @@
+ #else
+     std::array<char, 16> posixName = {};
+     dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
++#ifdef __APPLE__
++    ::pthread_setname_np(posixName.data());   // macOS: names the calling thread only
++#else
+     ::pthread_setname_np(pthread_self(), posixName.data());
+ #endif
++#endif
+   }
+ 
+ 
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/util/util_math.h /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/util/util_math.h
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/util/util_math.h	2026-12-14 05:49:11.710855847 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/util/util_math.h	2026-12-29 04:44:31.285932147 +0800
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cmath>
++#include <cstddef>
+ 
+ namespace dxvk {
+   
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/util/util_win32_compat.h /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/util/util_win32_compat.h
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/util/util_win32_compat.h	2026-12-14 05:49:11.710855847 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/util/util_win32_compat.h	2026-12-29 04:44:31.286294621 +0800
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#if defined(__unix__)
++#if defined(__unix__) || defined(__APPLE__)
+ 
+ #include <windows.h>
+ #include <dlfcn.h>
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/vulkan/vulkan_loader.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/vulkan/vulkan_loader.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/vulkan/vulkan_loader.cpp	2026-12-14 05:49:11.712217231 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/vulkan/vulkan_loader.cpp	2026-12-29 04:44:31.286676864 +0800
+@@ -5,22 +5,33 @@
+ #include "../util/log/log.h"
+ 
+ #include "../util/util_string.h"
++#include "../util/util_env.h"
+ #include "../util/util_win32_compat.h"
+ 
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
+-    static const std::array<const char*, 2> dllNames = {{
++    static const std::vector<const char*> dllNames = {{
+ #ifdef _WIN32
+       "winevulkan.dll",
+       "vulkan-1.dll",
++#elif defined(__APPLE__)
++      "libvulkan.1.dylib",          // the Khronos loader (Vulkan SDK, or bundled next to the app)
++      "libvulkan.dylib",
++      "/usr/local/lib/libvulkan.1.dylib",
+ #else
+       "libvulkan.so",
+       "libvulkan.so.1",
+ #endif
+     }};
+ 
+-    for (auto dllName : dllNames) {
++    // DXVK_VULKAN_LOADER: an explicit loader path (an app bundle shipping its own loader)
++    std::vector<const char*> names = dllNames;
++    static std::string loaderEnv = env::getEnvVar("DXVK_VULKAN_LOADER");
++    if (!loaderEnv.empty())
++      names.insert(names.begin(), loaderEnv.c_str());
++
++    for (auto dllName : names) {
+       HMODULE library = LoadLibraryA(dllName);
+ 
+       if (!library)
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/host/wsi_platform_host.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/host/wsi_platform_host.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/host/wsi_platform_host.cpp	1970-01-01 08:00:00.000000000 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/host/wsi_platform_host.cpp	2026-12-29 04:44:57.925280927 +0800
+@@ -0,0 +1,171 @@
++#if defined(DXVK_WSI_HOST)
++
++// Host WSI: windows belong to the embedding application (see include/native/wsi/native_host.h).
++#include "../wsi_platform.h"
++#include "../wsi_monitor.h"
++#include "../wsi_window.h"
++#include "../../util/util_string.h"
++#include "../../util/log/log.h"
++#include "native/wsi/native_host.h"
++
++#include <windows.h>
++#include <cstring>
++#include <array>
++
++namespace dxvk::wsi {
++
++  static DxvkHostWsiCallbacks g_cb = {};
++  static const HMONITOR g_monitor = reinterpret_cast<HMONITOR>(uintptr_t(1));
++
++  // modes offered to the game: common sizes up to the display's, at its refresh rate
++  static const std::array<std::array<uint32_t, 2>, 14> g_sizes = {{
++    { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 }, { 1280, 1024 }, { 1366, 768 },
++    { 1440, 900 }, { 1600, 900 }, { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 3840, 2160 },
++  }};
++
++  class HostWsiDriver : public WsiDriver {
++    void display(uint32_t* w, uint32_t* h, uint32_t* mhz) {
++      *w = 1920; *h = 1080; *mhz = 60000;
++      if (g_cb.get_display) g_cb.get_display(w, h, mhz);
++    }
++    void fillMode(uint32_t w, uint32_t h, uint32_t mhz, WsiMode* m) {
++      m->width = w; m->height = h;
++      m->refreshRate = WsiRational { mhz, 1000 };
++      m->bitsPerPixel = 32;
++      m->interlaced = false;
++    }
++  public:
++    std::vector<const char *> getInstanceExtensions() {
++#if defined(__ANDROID__)
++      return { VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface" };
++#else
++      return { VK_KHR_SURFACE_EXTENSION_NAME, "VK_EXT_metal_surface" };
++#endif
++    }
++
++    HMONITOR getDefaultMonitor() { return g_monitor; }
++    HMONITOR enumMonitors(uint32_t index) { return index == 0 ? g_monitor : nullptr; }
++    HMONITOR enumMonitors(const LUID *adapterLUID[], uint32_t numLUIDs, uint32_t index) { return enumMonitors(index); }
++
++    bool getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) {
++      const char* n = "\\\\.\\DISPLAY1";
++      for (size_t i = 0; i < 32; i++) { Name[i] = WCHAR(n[i]); if (!n[i]) break; }
++      return true;
++    }
++
++    bool getDesktopCoordinates(HMONITOR hMonitor, RECT* pRect) {
++      uint32_t w, h, mhz; display(&w, &h, &mhz);
++      pRect->left = 0; pRect->top = 0; pRect->right = LONG(w); pRect->bottom = LONG(h);
++      return true;
++    }
++
++    bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode* pMode) {
++      uint32_t w, h, mhz; display(&w, &h, &mhz);
++      uint32_t k = 0;
++      for (const auto& s : g_sizes) {
++        if (s[0] > w || s[1] > h || (s[0] == w && s[1] == h))
++          continue;
++        if (k++ == modeNumber) { fillMode(s[0], s[1], mhz, pMode); return true; }
++      }
++      if (k == modeNumber) { fillMode(w, h, mhz, pMode); return true; }   // the native mode last
++      return false;
++    }
++
++    bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode* pMode) {
++      uint32_t w, h, mhz; display(&w, &h, &mhz);
++      fillMode(w, h, mhz, pMode);
++      return true;
++    }
++
++    bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode* pMode) { return getCurrentDisplayMode(hMonitor, pMode); }
++
++    WsiEdidData getMonitorEdid(HMONITOR hMonitor) { return {}; }
++
++    void getWindowSize(HWND hWindow, uint32_t* pWidth, uint32_t* pHeight) {
++      uint32_t w = 0, h = 0;
++      if (g_cb.get_window_size) g_cb.get_window_size(hWindow, &w, &h);
++      if (pWidth) *pWidth = w;
++      if (pHeight) *pHeight = h;
++    }
++
++    void resizeWindow(HWND hWindow, DxvkWindowState* pState, uint32_t width, uint32_t height) {
++      if (g_cb.resize_window) g_cb.resize_window(hWindow, width, height);
++    }
++
++    void saveWindowState(HWND, DxvkWindowState*, bool) { }
++    void restoreWindowState(HWND, DxvkWindowState*, bool) { }
++
++    bool setWindowMode(HMONITOR hMonitor, HWND hWindow, DxvkWindowState* pState, const WsiMode& mode) {
++      if (g_cb.resize_window) g_cb.resize_window(hWindow, mode.width, mode.height);
++      return true;
++    }
++
++    bool enterFullscreenMode(HMONITOR hMonitor, HWND hWindow, DxvkWindowState* pState, bool modeSwitch) {
++      return g_cb.set_fullscreen ? g_cb.set_fullscreen(hWindow, 1) != 0 : true;
++    }
++
++    bool leaveFullscreenMode(HWND hWindow, DxvkWindowState* pState) {
++      return g_cb.set_fullscreen ? g_cb.set_fullscreen(hWindow, 0) != 0 : true;
++    }
++
++    bool restoreDisplayMode() { return true; }
++    HMONITOR getWindowMonitor(HWND hWindow) { return g_monitor; }
++    bool isWindow(HWND hWindow) { return g_cb.is_window ? g_cb.is_window(hWindow) != 0 : hWindow != nullptr; }
++    bool isMinimized(HWND hWindow) { return g_cb.is_minimized ? g_cb.is_minimized(hWindow) != 0 : false; }
++    bool isOccluded(HWND hWindow) { return false; }
++    void updateFullscreenWindow(HMONITOR, HWND, bool) { }
++
++    VkResult createSurface(HWND hWindow, PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr, VkInstance instance, VkSurfaceKHR* pSurface) {
++      void* layer = g_cb.get_metal_layer ? g_cb.get_metal_layer(hWindow) : nullptr;
++      if (!layer) {
++        Logger::err("Host WSI: no native surface handle for the window");
++        return VK_ERROR_INITIALIZATION_FAILED;
++      }
++#if defined(__ANDROID__)
++      // VK_KHR_android_surface, declared here so the build needs no Android NDK headers
++      struct AndroidSurfaceCreateInfo { VkStructureType sType; const void* pNext; VkFlags flags; void* window; };
++      typedef VkResult (VKAPI_PTR *PFN_CreateAndroidSurface)(VkInstance, const AndroidSurfaceCreateInfo*, const VkAllocationCallbacks*, VkSurfaceKHR*);
++      auto create = reinterpret_cast<PFN_CreateAndroidSurface>(pfnVkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR"));
++      if (!create) {
++        Logger::err("Host WSI: vkCreateAndroidSurfaceKHR not available");
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++      }
++      AndroidSurfaceCreateInfo info = { VkStructureType(1000008000), nullptr, 0, layer };   // VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR
++      return create(instance, &info, nullptr, pSurface);
++#else
++      // VK_EXT_metal_surface, declared here so the build needs no platform headers
++      struct MetalSurfaceCreateInfo { VkStructureType sType; const void* pNext; VkFlags flags; const void* pLayer; };
++      typedef VkResult (VKAPI_PTR *PFN_CreateMetalSurface)(VkInstance, const MetalSurfaceCreateInfo*, const VkAllocationCallbacks*, VkSurfaceKHR*);
++      auto create = reinterpret_cast<PFN_CreateMetalSurface>(pfnVkGetInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT"));
++      if (!create) {
++        Logger::err("Host WSI: vkCreateMetalSurfaceEXT not available");
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++      }
++      MetalSurfaceCreateInfo info = { VkStructureType(1000217000), nullptr, 0, layer };   // VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT
++      return create(instance, &info, nullptr, pSurface);
++#endif
++    }
++  };
++
++  static bool createHostDriver(WsiDriver **driver) {
++    if (!g_cb.version) {
++      Logger::err("Host WSI: dxvk_host_wsi_set_callbacks was not called");
++      return false;
++    }
++    *driver = new HostWsiDriver();
++    return true;
++  }
++
++  WsiBootstrap HostWSI = {
++    "Host",
++    createHostDriver
++  };
++
++}
++
++extern "C" __attribute__((visibility("default"))) void dxvk_host_wsi_set_callbacks(const DxvkHostWsiCallbacks* callbacks) {
++  if (callbacks)
++    dxvk::wsi::g_cb = *callbacks;
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/meson.build /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/meson.build
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/meson.build	2026-12-14 05:49:11.712638571 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/meson.build	2026-12-29 04:44:31.287437596 +0800
+@@ -13,6 +13,7 @@
+   'glfw/wsi_monitor_glfw.cpp',
+   'glfw/wsi_platform_glfw.cpp',
+   'glfw/wsi_window_glfw.cpp',
++  'host/wsi_platform_host.cpp',
+ ]
+ 
+ wsi_deps = [ dep_displayinfo ]
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/wsi_platform.cpp /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/wsi_platform.cpp
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/wsi_platform.cpp	2026-12-14 05:49:11.713285139 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/wsi_platform.cpp	2026-12-29 04:44:31.287702875 +0800
+@@ -12,6 +12,9 @@
+ #if defined(DXVK_WSI_WIN32)
+     &Win32WSI,
+ #endif
++#if defined(DXVK_WSI_HOST)
++    &HostWSI,
++#endif
+ #if defined(DXVK_WSI_SDL3)
+     &Sdl3WSI,
+ #endif
+diff -ruN '--exclude=.git' '--exclude=.wraplock' '--exclude=build*' /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/wsi_platform.h /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/wsi_platform.h
+--- /home/carlo/RE1-Remake-Recomp/framework/third_party/dxvk/src/wsi/wsi_platform.h	2026-12-14 05:49:11.713285139 +0800
++++ /home/carlo/DMC4-Recomp-Android/framework/third_party/dxvk/src/wsi/wsi_platform.h	2026-12-29 04:44:31.287906773 +0800
+@@ -114,6 +114,9 @@
+ #if defined(DXVK_WSI_WIN32)
+   extern WsiBootstrap Win32WSI;
+ #endif
++#if defined(DXVK_WSI_HOST)
++  extern WsiBootstrap HostWSI;
++#endif
+ #if defined(DXVK_WSI_SDL3)
+   extern WsiBootstrap Sdl3WSI;
+ #endif

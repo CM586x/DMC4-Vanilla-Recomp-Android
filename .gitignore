@@ -1,0 +1,43 @@
+# Game binaries & derived output (never commit or distribute)
+orig.exe
+orig_wrapped.exe
+*.exe
+*.dll
+nativeDX10/
+nativePC/
+gen/
+gen_tmp/
+
+# Build output, keystores, logs, and local venv
+build/
+local_res/
+build-macos-dist/
+.venv
+external/
+refs/
+*.log
+*.apk
+*.keystore
+*.so
+*.o
+*.a
+.DS_Store
+
+# Upstream third-party source trees (see patches/)
+framework/third_party/
+
+# Leftover unrelated template assets from sibling projects
+docs/logo.png
+docs/screenshot.jpg
+docs/README_PUBLIC.md
+src/android/android_entry.c
+src/android/re1_prep.cpp
+src/android/re1_prep.h
+src/android/vk_core.c
+src/android/vk_draw.c
+src/android/vk_internal.h
+src/android/d3d10_bridge.cpp
+scripts/build_android_apk.sh
+scripts/build_dmc4_apk.sh
+scripts/apply_gog_cheats.py
+scripts/test_spv_patches.py
