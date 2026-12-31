@@ -97,7 +97,8 @@ public class MainActivity extends NativeActivity {
     private static final String KEY_COMBO_ACTION = "ctrl_combo_act";  // 0=Lock+ATK(Y), 1=Lock+GUN(X), 2=Lock+STYLE(B)
     private static final String KEY_TOUCH_DRAG_CAM = "ctrl_drag_cam";
     private static final String KEY_CAM_MODE = "ctrl_cam_mode";       // 0=Right Stick, 1=Screen Drag (Hide RS), 2=Both
-    private static final String KEY_CAM_SENS = "ctrl_cam_sens_pct";   // 50..200
+    private static final String KEY_CAM_SENS = "ctrl_cam_sens_pct";   // 50..400
+    private static final String KEY_CAM_DRAG_SPEED = "ctrl_cam_drag_pct"; // 50..500 (Screen Drag speed)
     private static final String KEY_INVERT_CAM_Y = "ctrl_invert_y";
     private static final String KEY_DEADZONE = "ctrl_deadzone_pct";   // 0..25
 
@@ -185,6 +186,8 @@ public class MainActivity extends NativeActivity {
     private CheckBox invertCamYCheckBox;
     private TextView camSensLabel;
     private SeekBar camSensSeek;
+    private TextView camDragLabel;
+    private SeekBar camDragSeek;
     private TextView deadzoneLabel;
     private SeekBar deadzoneSeek;
     private CheckBox autoHidePadCheckBox;
@@ -222,6 +225,7 @@ public class MainActivity extends NativeActivity {
     private int comboAction = 0;       // 0=Lock+ATK(Y), 1=Lock+GUN(X), 2=Lock+STYLE(B)
     private int camMode = 1;           // 0=Right Stick, 1=Screen Drag (Hide RS), 2=Stick+Drag
     private int camSensPct = 100;
+    private int camDragSpeedPct = 150;
     private boolean invertCamY = false;
     private int deadzonePct = 8;
 
@@ -435,7 +439,8 @@ public class MainActivity extends NativeActivity {
             camMode = sp.getBoolean(KEY_TOUCH_DRAG_CAM, true) ? 1 : 0;
         }
         if (camMode < 0 || camMode > 2) camMode = 1;
-        camSensPct = Math.max(50, Math.min(200, sp.getInt(KEY_CAM_SENS, 100)));
+        camSensPct = Math.max(50, Math.min(400, sp.getInt(KEY_CAM_SENS, 100)));
+        camDragSpeedPct = Math.max(50, Math.min(500, sp.getInt(KEY_CAM_DRAG_SPEED, 150)));
         invertCamY = sp.getBoolean(KEY_INVERT_CAM_Y, false);
         deadzonePct = Math.max(0, Math.min(25, sp.getInt(KEY_DEADZONE, 8)));
 
@@ -451,7 +456,7 @@ public class MainActivity extends NativeActivity {
         touchView.setDynamicLeftStick(dynamicLs);
         touchView.setControlStyle(controlStyle);
         touchView.setCombatOptions(aimMode, showQuickCombo, comboAction);
-        touchView.setCameraTuning(camMode, camSensPct / 100f, invertCamY, deadzonePct / 100f);
+        touchView.setCameraTuning(camMode, camSensPct / 100f, camDragSpeedPct / 100f, invertCamY, deadzonePct / 100f);
         root.addView(touchView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1271,7 +1276,7 @@ public class MainActivity extends NativeActivity {
                     .putInt(KEY_CAM_MODE, camMode)
                     .putBoolean(KEY_TOUCH_DRAG_CAM, camMode > 0)
                     .apply();
-                touchView.setCameraTuning(camMode, camSensPct / 100f, invertCamY, deadzonePct / 100f);
+                touchView.setCameraTuning(camMode, camSensPct / 100f, camDragSpeedPct / 100f, invertCamY, deadzonePct / 100f);
                 refreshAllMenuUi();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, i == 1 ? 1.25f : 1f);
@@ -1287,7 +1292,7 @@ public class MainActivity extends NativeActivity {
         invertCamYCheckBox.setOnCheckedChangeListener((btn, checked) -> {
             invertCamY = checked;
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_INVERT_CAM_Y, invertCamY).apply();
-            touchView.setCameraTuning(camMode, camSensPct / 100f, invertCamY, deadzonePct / 100f);
+            touchView.setCameraTuning(camMode, camSensPct / 100f, camDragSpeedPct / 100f, invertCamY, deadzonePct / 100f);
             pushAllNativeOptions();
         });
         page.addView(invertCamYCheckBox);
@@ -1299,13 +1304,13 @@ public class MainActivity extends NativeActivity {
         page.addView(camSensLabel);
 
         camSensSeek = new SeekBar(this);
-        camSensSeek.setMax(150); // 50% .. 200%
+        camSensSeek.setMax(350); // 50% .. 400%
         camSensSeek.setProgress(camSensPct - 50);
         camSensSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
                 camSensPct = 50 + p;
                 camSensLabel.setText("Camera Sensitivity: " + camSensPct + "%");
-                touchView.setCameraTuning(camMode, camSensPct / 100f, invertCamY, deadzonePct / 100f);
+                touchView.setCameraTuning(camMode, camSensPct / 100f, camDragSpeedPct / 100f, invertCamY, deadzonePct / 100f);
                 if (fromUser) {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CAM_SENS, camSensPct).apply();
                     pushAllNativeOptions();
@@ -1315,6 +1320,29 @@ public class MainActivity extends NativeActivity {
             @Override public void onStopTrackingTouch(SeekBar sb) {}
         });
         page.addView(camSensSeek);
+
+        camDragLabel = new TextView(this);
+        camDragLabel.setTextColor(0xFFDDDDDD);
+        camDragLabel.setTextSize(12.5f);
+        camDragLabel.setPadding(0, dp(4), 0, dp(2));
+        page.addView(camDragLabel);
+
+        camDragSeek = new SeekBar(this);
+        camDragSeek.setMax(450); // 50% .. 500%
+        camDragSeek.setProgress(camDragSpeedPct - 50);
+        camDragSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                camDragSpeedPct = 50 + p;
+                camDragLabel.setText("Right-Screen Drag Speed: " + camDragSpeedPct + "%");
+                touchView.setCameraTuning(camMode, camSensPct / 100f, camDragSpeedPct / 100f, invertCamY, deadzonePct / 100f);
+                if (fromUser) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CAM_DRAG_SPEED, camDragSpeedPct).apply();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(camDragSeek);
 
         deadzoneLabel = new TextView(this);
         deadzoneLabel.setTextColor(0xFFDDDDDD);
@@ -1329,7 +1357,7 @@ public class MainActivity extends NativeActivity {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
                 deadzonePct = p;
                 deadzoneLabel.setText("Stick Deadzone: " + deadzonePct + "%");
-                touchView.setCameraTuning(camMode, camSensPct / 100f, invertCamY, deadzonePct / 100f);
+                touchView.setCameraTuning(camMode, camSensPct / 100f, camDragSpeedPct / 100f, invertCamY, deadzonePct / 100f);
                 if (fromUser) {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_DEADZONE, deadzonePct).apply();
                     pushAllNativeOptions();
@@ -1621,6 +1649,7 @@ public class MainActivity extends NativeActivity {
         }
 
         if (camSensLabel != null) camSensLabel.setText("Camera Sensitivity: " + camSensPct + "%");
+        if (camDragLabel != null) camDragLabel.setText("Right-Screen Drag Speed: " + camDragSpeedPct + "%");
         if (deadzoneLabel != null) deadzoneLabel.setText("Stick Deadzone: " + deadzonePct + "%");
         if (opacityLabel != null) opacityLabel.setText("Touch Opacity: " + Math.round(ctrlOpacity * 100f) + "%");
         if (scaleLabel != null) scaleLabel.setText("Touch Button Size: " + Math.round(ctrlScale * 100f) + "%");
@@ -2000,6 +2029,7 @@ public class MainActivity extends NativeActivity {
         // Camera & stick tuning + Screen-Drag Camera (replaces RS when camMode == 1)
         private int camMode = 1; // 0=Right Stick, 1=Screen Drag (Hide RS), 2=Both
         private float camSens = 1.0f;
+        private float camDragSpeed = 1.5f;
         private boolean invertCamY = false;
         private float deadzone = 0.08f;
         private int camDragPid = -1;
@@ -2088,9 +2118,10 @@ public class MainActivity extends NativeActivity {
             invalidate();
         }
 
-        void setCameraTuning(int mode, float sens, boolean invY, float dz) {
+        void setCameraTuning(int mode, float sens, float dragSpeed, boolean invY, float dz) {
             camMode = Math.max(0, Math.min(2, mode));
-            camSens = clamp(sens, 0.25f, 2.5f);
+            camSens = clamp(sens, 0.25f, 4.0f);
+            camDragSpeed = clamp(dragSpeed, 0.5f, 5.0f);
             invertCamY = invY;
             deadzone = clamp(dz, 0f, 0.35f);
             if (!allowScreenDrag() && camDragPid != -1) {
@@ -2494,13 +2525,14 @@ public class MainActivity extends NativeActivity {
                         camDragLastY = y;
                         camDragLastMs = evMs;
                         float normH = Math.max(360f, viewH);
-                        // Refresh-rate & DPI independent velocity -> smooth 1:1 mobile action camera feel
-                        float tx = clamp(((dx / normH) / dtSec) * 0.55f * camSens, -1f, 1f);
-                        float ty = clamp(((-dy / normH) / dtSec) * 0.55f * camSens, -1f, 1f);
-                        camDragOutX = camDragOutX * 0.30f + tx * 0.70f;
-                        camDragOutY = camDragOutY * 0.30f + ty * 0.70f;
+                        // Refresh-rate & DPI independent velocity -> snappy mobile action camera drag
+                        float gain = 0.85f * camSens * camDragSpeed;
+                        float tx = clamp(((dx / normH) / dtSec) * gain, -1f, 1f);
+                        float ty = clamp(((-dy / normH) / dtSec) * gain, -1f, 1f);
+                        camDragOutX = camDragOutX * 0.20f + tx * 0.80f;
+                        camDragOutY = camDragOutY * 0.20f + ty * 0.80f;
                         removeCallbacks(camDragDecay);
-                        postDelayed(camDragDecay, 45);
+                        postDelayed(camDragDecay, 55);
                         continue;
                     }
                     float ddx = x - dpX, ddy = y - dpY;

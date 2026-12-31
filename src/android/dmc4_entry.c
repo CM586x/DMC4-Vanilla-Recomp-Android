@@ -275,7 +275,7 @@ JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetGamepa
     JNIEnv *env, jclass cls, jfloat camSens, jboolean invertCamY, jfloat deadzone) {
     (void)env; (void)cls;
     if (camSens < 0.25f) camSens = 0.25f;
-    if (camSens > 2.50f) camSens = 2.50f;
+    if (camSens > 4.00f) camSens = 4.00f;
     if (deadzone < 0.0f) deadzone = 0.0f;
     if (deadzone > 0.35f) deadzone = 0.35f;
     g_pad_cam_sens = (float)camSens;
