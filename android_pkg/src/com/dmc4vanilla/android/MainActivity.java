@@ -56,6 +56,7 @@ public class MainActivity extends NativeActivity {
     public static native void nativeSetDisplayOptions(int fpsCap, int maxAniso, int mipBiasTenths, boolean asyncShaders);
     public static native void nativeSetAudioVolume(float gain);
     public static native void nativeSetThermalMode(int mode);
+    public static native void nativeSetResolutionPreset(int w, int h, boolean maliBoost);
     public static native String nativeGetGpuInfo();
     public static native void nativeSaveShaderCache();
     public static native void nativeClearShaderCache();
@@ -76,6 +77,7 @@ public class MainActivity extends NativeActivity {
     private static final String KEY_SHOW_FPS_LEGACY = "show_fps";
     private static final String KEY_FPS_CAP = "fps_cap";              // 30, 40, 45, 50, 60, 120, 0(Max)
     private static final String KEY_THERMAL_MODE = "thermal_mode";    // 0=Cool, 1=Balanced, 2=Max Perf
+    private static final String KEY_RES_PRESET = "gfx_res_preset";    // 0=Auto, 1=360p, 2=480p, 3=540p, 4=600p, 5=720p, 6=1080p
     private static final String KEY_ASYNC_SHADERS = "gfx_async_shaders";
     private static final String KEY_SHADER_HUD = "gfx_shader_hud";
     private static final String KEY_ANISO = "gfx_aniso";              // 0=Default, 1=Off, 4, 8, 16
@@ -101,6 +103,9 @@ public class MainActivity extends NativeActivity {
 
     private static final int[] FPS_VALUES = new int[] { 30, 40, 45, 50, 60, 120, 0 };
     private static final String[] FPS_LABELS = new String[] { "30", "40", "45", "50", "60", "120", "Max" };
+    private static final String[] RES_LABELS = new String[] { "Auto", "360p", "480p", "540p", "600p", "720p", "1080p" };
+    private static final int[] RES_W = new int[] { 0, 640, 854, 960, 1066, 1280, 1920 };
+    private static final int[] RES_H = new int[] { 0, 360, 480, 540,  600,  720, 1080 };
     private static final String[] THERMAL_LABELS = new String[] { "Cool (Low Heat)", "Balanced", "Max Perf" };
     private static final String[] CAM_MODE_LABELS = new String[] { "Right Stick", "Screen Drag (No RS)", "Stick + Drag" };
     private static final String[] HUD_LABELS = new String[] { "Off", "FPS", "Compact", "Full" };
@@ -144,6 +149,8 @@ public class MainActivity extends NativeActivity {
     private LinearLayout editBar;
 
     // Tab 0: Performance controls
+    private Button[] resBtns = new Button[RES_LABELS.length];
+    private TextView resNoteText;
     private Button[] fpsBtns = new Button[FPS_VALUES.length];
     private TextView fpsNoteText;
     private Button[] thermalBtns = new Button[THERMAL_LABELS.length];
@@ -195,6 +202,7 @@ public class MainActivity extends NativeActivity {
     private int hudPos = 0;            // 0=Top-Left, 1=Top-Center, 2=Top-Right
     private int fpsCap = 0;
     private int thermalMode = 1;       // 0=Cool, 1=Balanced, 2=Max Perf
+    private int resPreset = 0;         // 0=Auto, 1=360p, 2=480p, 3=540p, 4=600p, 5=720p, 6=1080p
     private boolean asyncShaders = true;
     private boolean showShaderHud = true;
     private int gfxAniso = 0;
@@ -396,6 +404,8 @@ public class MainActivity extends NativeActivity {
         if (!inArray(fpsCap, FPS_VALUES)) fpsCap = 0;
         thermalMode = sp.getInt(KEY_THERMAL_MODE, 1);
         if (thermalMode < 0 || thermalMode > 2) thermalMode = 1;
+        resPreset = sp.getInt(KEY_RES_PRESET, 0);
+        if (resPreset < 0 || resPreset >= RES_LABELS.length) resPreset = 0;
         asyncShaders = sp.getBoolean(KEY_ASYNC_SHADERS, true);
         showShaderHud = sp.getBoolean(KEY_SHADER_HUD, true);
         gfxAniso = sp.getInt(KEY_ANISO, 0);
@@ -509,6 +519,7 @@ public class MainActivity extends NativeActivity {
     private void pushAllNativeOptions() {
         try {
             nativeSetThermalMode(thermalMode);
+            nativeSetResolutionPreset(RES_W[resPreset], RES_H[resPreset], false);
             nativeSetDisplayOptions(fpsCap, gfxAniso, gfxMipBias, asyncShaders);
             nativeSetAudioVolume(audioVolPct / 100f);
             nativeSetGamepadTuning(camSensPct / 100f, invertCamY, deadzonePct / 100f);
@@ -696,7 +707,7 @@ public class MainActivity extends NativeActivity {
         header.setPadding(0, 0, 0, dp(8));
 
         TextView brand = new TextView(this);
-        brand.setText("DEVIL MAY CRY 4 SE");
+        brand.setText("DEVIL MAY CRY 4");
         brand.setTextColor(Color.WHITE);
         brand.setTextSize(15.5f);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
@@ -779,6 +790,66 @@ public class MainActivity extends NativeActivity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(0, dp(2), 0, dp(8));
+
+        // Render Resolution Preset (360p / 480p / 540p / 600p / 720p / 1080p)
+        page.addView(makeSectionLabel("Render Resolution (Writes config.ini · Restart to Apply)"));
+        LinearLayout resRow1 = new LinearLayout(this);
+        resRow1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout resRow2 = new LinearLayout(this);
+        resRow2.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < RES_LABELS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(RES_LABELS[i], COL_BTN_OFF);
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setOnClickListener(v -> {
+                resPreset = idx;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_RES_PRESET, resPreset).apply();
+                try { nativeSetResolutionPreset(RES_W[resPreset], RES_H[resPreset], false); } catch (Throwable ignored) {}
+                refreshAllMenuUi();
+                String msg = (resPreset == 0)
+                    ? "Resolution: Auto (uses in-game PC Settings)"
+                    : ("Resolution set to " + RES_W[resPreset] + "x" + RES_H[resPreset] + " (" + RES_LABELS[resPreset] + ") — tap Restart to apply");
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if ((i < 4 && i > 0) || (i >= 4 && i > 4)) lp.leftMargin = dp(5);
+            resBtns[i] = b;
+            (i < 4 ? resRow1 : resRow2).addView(b, lp);
+        }
+        page.addView(resRow1);
+        LinearLayout.LayoutParams rr2lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rr2lp.topMargin = dp(5);
+        page.addView(resRow2, rr2lp);
+
+        LinearLayout boostRow = new LinearLayout(this);
+        boostRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brlp.topMargin = dp(6);
+        Button maliBoostBtn = makeSmallBtn("540p + Mali Boost (Max FPS)", 0xFF00695C);
+        maliBoostBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        maliBoostBtn.setOnClickListener(v -> {
+            resPreset = 3; // 540p (960x540)
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_RES_PRESET, resPreset).apply();
+            try { nativeSetResolutionPreset(960, 540, true); } catch (Throwable ignored) {}
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            Toast.makeText(this, "Applied 540p + Mali Boost (HDR/Shadows/Blur/Effects)! Restarting...", Toast.LENGTH_SHORT).show();
+            uiHandler.postDelayed(this::restartApp, 400);
+        });
+        boostRow.addView(maliBoostBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f));
+        Button applyRestartBtn = makeSmallBtn("Restart App", 0xFF455A64);
+        LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f);
+        arlp.leftMargin = dp(6);
+        applyRestartBtn.setOnClickListener(v -> {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            uiHandler.postDelayed(this::restartApp, 250);
+        });
+        boostRow.addView(applyRestartBtn, arlp);
+        page.addView(boostRow, brlp);
+
+        resNoteText = makeSubNote("");
+        page.addView(resNoteText);
 
         // FPS Limiter (30 / 40 / 45 / 50 / 60 / 120 / Max)
         page.addView(makeSectionLabel("FPS Limiter (Live · Precision Pacing)"));
@@ -979,7 +1050,7 @@ public class MainActivity extends NativeActivity {
         page.addView(makeSubNote("Sharp (-0.5) adds crisp detail; Fast (+1.0) reduces texture bandwidth."));
 
         // Master Audio Volume (Live)
-        page.addView(makeSectionLabel("Master Audio Volume (Live · XAudio2)"));
+        page.addView(makeSectionLabel("Master Audio Volume (Live · DirectSound8)"));
         LinearLayout volHeader = new LinearLayout(this);
         volHeader.setOrientation(LinearLayout.HORIZONTAL);
         volHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -1488,6 +1559,11 @@ public class MainActivity extends NativeActivity {
     }
 
     private void refreshAllMenuUi() {
+        for (int i = 0; i < RES_LABELS.length; i++) styleToggleBtn(resBtns[i], resPreset == i);
+        if (resNoteText != null) {
+            if (resPreset == 0) resNoteText.setText("Auto: Uses in-game PC Settings resolution. Pick 540p (960x540) for Dimensity 6020 / Mali-G57!");
+            else resNoteText.setText("Active preset: " + RES_W[resPreset] + "x" + RES_H[resPreset] + " (" + RES_LABELS[resPreset] + ") with HW DPU scaling. Restart to apply.");
+        }
         for (int i = 0; i < FPS_VALUES.length; i++) styleToggleBtn(fpsBtns[i], fpsCap == FPS_VALUES[i]);
         if (fpsNoteText != null) {
             if (fpsCap == 0) fpsNoteText.setText("Max: Unlimited FPS (best responsiveness, higher battery use).");

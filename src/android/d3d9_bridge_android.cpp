@@ -58,6 +58,7 @@ extern "C" {
 static std::mutex g_win_mu;
 static ANativeWindow *g_android_window = nullptr;
 static uint32_t g_win_w = 1280, g_win_h = 720;
+static uint32_t g_native_win_w = 0, g_native_win_h = 0;
 static volatile float g_live_fps = 0.0f;
 static volatile int64_t g_present_count = 0;
 static uint32_t g_bb_w = 1280, g_bb_h = 720;
@@ -69,6 +70,8 @@ static std::atomic<int> g_opt_aniso           { 0 };
 static std::atomic<int> g_opt_async_shaders   { 1 };
 static std::atomic<int> g_opt_mip_bias_tenths { 0 };
 static std::atomic<int> g_opt_thermal_mode    { 1 };
+static std::atomic<int> g_opt_res_w           { 0 };
+static std::atomic<int> g_opt_res_h           { 0 };
 
 static bool g_hw_bc_support   = true;
 static bool g_hw_astc_support = false;
@@ -89,7 +92,7 @@ static std::atomic<int> g_prewarm_compiled { 0 };
 // ---- 64 KiB mprotect + SIGSEGV dirty-chunk tracker for large D3DLOCK_DISCARD buffers ----
 static constexpr uint32_t DIRTY_CHUNK_SHIFT = 16;             // 64 KiB (multiple of 4KB & 16KB pages)
 static constexpr uint32_t DIRTY_CHUNK_SIZE  = 1u << DIRTY_CHUNK_SHIFT;
-static constexpr uint32_t DIRTY_MIN_BYTES   = 256u * 1024u;   // Track dynamic ring buffers >= 256 KB
+static constexpr uint32_t DIRTY_MIN_BYTES   = 512u * 1024u;   // Track large dynamic ring buffers >= 512 KB (avoids TLB shootdown on medium VBs)
 static constexpr uint32_t DIRTY_MAX_CHUNKS  = 512u;           // Up to 32 MB per buffer
 static constexpr uint32_t DIRTY_MAX_SLOTS   = 32u;
 
@@ -181,9 +184,9 @@ struct D3D9StateCache {
     uint32_t vb[16], vb_off[16], vb_stride[16], vb_freq[16];
     uint8_t  vb_freq_valid[16];
     float    vs_c[256 * 4];
-    uint8_t  vs_c_valid[256];
+    uint64_t vs_c_mask[4];
     float    ps_c[224 * 4];
-    uint8_t  ps_c_valid[224];
+    uint64_t ps_c_mask[4];
     int32_t  vs_b[16], ps_b[16];
     uint8_t  vs_b_valid[16], ps_b_valid[16];
     int32_t  vs_i[16 * 4], ps_i[16 * 4];
@@ -192,6 +195,36 @@ struct D3D9StateCache {
     bool     vp_valid = false;
     RECT     sc = {};
     bool     sc_valid = false;
+    bool     pso_dirty = true;
+    uint32_t last_prim_type = INV;
+
+    static inline bool mask_all_set(const uint64_t m[4], uint32_t start, uint32_t cnt) {
+        uint32_t end = start + cnt;
+        uint32_t w0 = start >> 6, w1 = (end - 1u) >> 6;
+        if (__builtin_expect(w0 == w1, 1)) {
+            uint64_t bits = (cnt == 64u) ? ~0ULL : (((1ULL << cnt) - 1ULL) << (start & 63u));
+            return (m[w0] & bits) == bits;
+        }
+        uint64_t head = ~0ULL << (start & 63u);
+        if ((m[w0] & head) != head) return false;
+        for (uint32_t w = w0 + 1u; w < w1; w++) if (m[w] != ~0ULL) return false;
+        uint32_t rem = end & 63u;
+        uint64_t tail = rem ? ((1ULL << rem) - 1ULL) : ~0ULL;
+        return (m[w1] & tail) == tail;
+    }
+    static inline void mask_set_range(uint64_t m[4], uint32_t start, uint32_t cnt) {
+        uint32_t end = start + cnt;
+        uint32_t w0 = start >> 6, w1 = (end - 1u) >> 6;
+        if (__builtin_expect(w0 == w1, 1)) {
+            uint64_t bits = (cnt == 64u) ? ~0ULL : (((1ULL << cnt) - 1ULL) << (start & 63u));
+            m[w0] |= bits;
+            return;
+        }
+        m[w0] |= (~0ULL << (start & 63u));
+        for (uint32_t w = w0 + 1u; w < w1; w++) m[w] = ~0ULL;
+        uint32_t rem = end & 63u;
+        m[w1] |= rem ? ((1ULL << rem) - 1ULL) : ~0ULL;
+    }
 
     void invalidate() {
         vs = ps = decl = ib = fvf = INV;
@@ -204,14 +237,16 @@ struct D3D9StateCache {
         memset(vb_off, 0, sizeof vb_off);
         memset(vb_stride, 0, sizeof vb_stride);
         memset(vb_freq_valid, 0, sizeof vb_freq_valid);
-        memset(vs_c_valid, 0, sizeof vs_c_valid);
-        memset(ps_c_valid, 0, sizeof ps_c_valid);
+        memset(vs_c_mask, 0, sizeof vs_c_mask);
+        memset(ps_c_mask, 0, sizeof ps_c_mask);
         memset(vs_b_valid, 0, sizeof vs_b_valid);
         memset(ps_b_valid, 0, sizeof ps_b_valid);
         memset(vs_i_valid, 0, sizeof vs_i_valid);
         memset(ps_i_valid, 0, sizeof ps_i_valid);
         vp_valid = false;
         sc_valid = false;
+        pso_dirty = true;
+        last_prim_type = INV;
     }
     inline void sync() {
         uint32_t gen = g_scache_gen.load(std::memory_order_acquire);
@@ -395,6 +430,29 @@ static void apply_android_window_frame_rate(ANativeWindow *win, int cap) {
     else if (fn_basic) fn_basic(win, hz, 1);
 }
 
+// Match Android ANativeWindow buffer geometry to the D3D9 backbuffer resolution so
+// DXVK blits 1:1 at render resolution (e.g. 960x540 instead of 2400x1080 = 5x less GPU blit
+// & SurfaceFlinger bandwidth on Mali-G57 MC2!) and Android's hardware DPU scales for free.
+static void sync_swapchain_surface_size(uint32_t bb_w, uint32_t bb_h) {
+    if (bb_w < 320 || bb_h < 240) return;
+    std::lock_guard<std::mutex> l(g_win_mu);
+    if (!g_android_window) return;
+    uint32_t nw = g_native_win_w ? g_native_win_w : (uint32_t)ANativeWindow_getWidth(g_android_window);
+    uint32_t nh = g_native_win_h ? g_native_win_h : (uint32_t)ANativeWindow_getHeight(g_android_window);
+    if (!nw || !nh) return;
+    uint32_t sw = std::min(bb_w, nw);
+    uint32_t sh = std::min(bb_h, nh);
+    if (sw != g_win_w || sh != g_win_h) {
+        if (ANativeWindow_setBuffersGeometry(g_android_window, (int32_t)sw, (int32_t)sh, 0) == 0) {
+            g_win_w = sw;
+            g_win_h = sh;
+            LOGI("ANativeWindow buffer geometry -> %ux%u (HW DPU scaled to %ux%u)", sw, sh, nw, nh);
+            fprintf(stderr, "[vk-surf] setBuffersGeometry %ux%u (panel %ux%u)\n", sw, sh, nw, nh);
+            fflush(stderr);
+        }
+    }
+}
+
 extern "C" void dmc4_set_android_window(ANativeWindow *win) {
     std::lock_guard<std::mutex> l(g_win_mu);
     g_android_window = win;
@@ -402,12 +460,14 @@ extern "C" void dmc4_set_android_window(ANativeWindow *win) {
         int32_t w = ANativeWindow_getWidth(win);
         int32_t h = ANativeWindow_getHeight(win);
         if (w > 0 && h > 0) {
+            if (!g_native_win_w || (uint32_t)w > g_native_win_w) g_native_win_w = (uint32_t)w;
+            if (!g_native_win_h || (uint32_t)h > g_native_win_h) g_native_win_h = (uint32_t)h;
             g_win_w = (uint32_t)w;
             g_win_h = (uint32_t)h;
-            android_set_screen_size(w, h);
+            android_set_screen_size((int)g_native_win_w, (int)g_native_win_h);
         }
         apply_android_window_frame_rate(win, g_opt_fps_cap.load(std::memory_order_relaxed));
-        LOGI("ANativeWindow bound: %p (%ux%u)", (void *)win, g_win_w, g_win_h);
+        LOGI("ANativeWindow bound: %p (%ux%u native=%ux%u)", (void *)win, g_win_w, g_win_h, g_native_win_w, g_native_win_h);
     } else {
         LOGI("ANativeWindow cleared");
     }
@@ -642,6 +702,18 @@ static PFN_Create9 load_dxvk_d3d9() {
 
     std::string cache_dir = std::string(rt_data_dir) + "/dxvk";
     mkdir(cache_dir.c_str(), 0755);
+    // One-time migration: drop stale VkPipelineCache built with legacy 6x-ALU float emulation
+    // while keeping dmc4_shaders.bin so startup prewarm immediately rebuilds lean native shaders.
+    std::string ver_marker = cache_dir + "/.vk_cache_v2_fastfloat";
+    struct stat vmst = {};
+    if (stat(ver_marker.c_str(), &vmst) != 0) {
+        unlink((cache_dir + "/vk_pipeline_cache.bin").c_str());
+        if (FILE *mf = fopen(ver_marker.c_str(), "wb")) {
+            fputs("v2\n", mf);
+            fclose(mf);
+        }
+        LOGI("Migrated vk_pipeline_cache.bin -> v2 (fast float emulation)");
+    }
     setenv("DXVK_WSI_DRIVER", "Host", 1);
     setenv("DXVK_LOG_PATH", cache_dir.c_str(), 1);
     setenv("DXVK_LOG_LEVEL", "error", 1);
@@ -653,7 +725,7 @@ static PFN_Create9 load_dxvk_d3d9() {
     int tmode = g_opt_thermal_mode.load(std::memory_order_relaxed);
     bool hybrid_cpu = (rt_cpu_is_hybrid() != 0);
     int comp_threads = (tmode == 0 || warm_cache) ? 2 : ((g_gpu_is_mali && hybrid_cpu) ? 3 : (tmode == 2 ? 4 : 3));
-    int max_latency  = (tmode == 0) ? 1 : 2;
+    int max_latency  = (tmode == 0) ? 1 : (g_gpu_is_mali ? 3 : 2);
 
     char dxvk_cfg[768];
     snprintf(dxvk_cfg, sizeof dxvk_cfg,
@@ -663,11 +735,11 @@ static PFN_Create9 load_dxvk_d3d9() {
              "dxvk.latencySleep = False; "
              "dxvk.enableDescriptorBuffer = False; "
              "dxvk.enableDescriptorHeap = False; "
-             "dxvk.enableUnifiedImageLayout = False; "
+             "dxvk.enableUnifiedImageLayouts = False; "
              "dxvk.enableDescriptorUpdateTemplates = True; "
              "d3d9.cachedWriteOnlyBuffers = True; "
              "d3d9.deviceLocalConstantBuffers = False; "
-             "d3d9.floatEmulation = False; "
+             "d3d9.floatEmulation = True; "
              "d3d9.useFP16 = True; "
              "d3d9.lenientClear = True; "
              "d3d9.countLosableResources = False; "
@@ -875,6 +947,7 @@ static const ModeXY kStdModes[] = {
     {960, 540},   // 540p 16:9 (44% less GPU work than 720p)
     {1024, 576},  // 576p 16:9
     {1024, 768},
+    {1066, 600},  // 600p 16:9
     {1152, 648},  // 648p 16:9
     {1280, 720},  // 720p 16:9
     {1280, 800},
@@ -967,6 +1040,14 @@ static void on_frame_presented(uint64_t pres_ticks) {
         g_perf_draws = 0; g_tk_d3d = 0; g_tk_pres = 0;
         fps_win_start = now;
         fps_win_frames = 0;
+
+        static uint64_t last_perf_log_ns = 0;
+        if (now - last_perf_log_ns >= 5000000000ull && fps > 0.5f) {
+            last_perf_log_ns = now;
+            fprintf(stderr, "[perf] %ux%u fps=%.1f fms=%.1f guest=%.1f d3d=%.1f pres=%.1f draws=%.0f sh=%u/%u\n",
+                    g_bb_w, g_bb_h, fps, fms, guest_ms, d3d_ms, pres_ms, draws, sh_done, sh_tot);
+            fflush(stderr);
+        }
 
         // Smart auto-save: whenever a shader compilation burst finishes and settles for >= 1.5s
         if (sh_comp != last_seen_comp) {
@@ -1277,6 +1358,9 @@ void pp_out(const D3DPRESENT_PARAMETERS *h, uint32_t g, BOOL orig_windowed) {
 }
 
 static inline void record_current_pso(uint32_t prim_type) {
+    if (__builtin_expect(!g_scache.pso_dirty && g_scache.last_prim_type == prim_type, 1)) return;
+    g_scache.pso_dirty = false;
+    g_scache.last_prim_type = prim_type;
     if (__builtin_expect(!g_scache.vs_hash || !g_scache.ps_hash, 0)) return;
     PsoKey k;
     k.vs_hash        = g_scache.vs_hash;
@@ -1297,7 +1381,6 @@ static inline void record_current_pso(uint32_t prim_type) {
     k.stencil_enable = g_scache.get_rs(D3DRS_STENCILENABLE, FALSE);
     k.fvf            = (g_scache.fvf == D3D9StateCache::INV) ? 0u : g_scache.fvf;
 
-    // Fast path: check under lock only on miss? Thread-safe single render thread in DMC4; use tiny mutex.
     static PsoKey s_last_pso = {};
     static bool   s_has_last = false;
     if (__builtin_expect(s_has_last && k == s_last_pso, 1)) return;
@@ -1331,6 +1414,8 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
                 if (pps[npp].BackBufferWidth && pps[npp].BackBufferHeight) {
                     g_bb_w = pps[npp].BackBufferWidth;
                     g_bb_h = pps[npp].BackBufferHeight;
+                    if (w->cls == 'd' && m->vidx == 16)
+                        sync_swapchain_surface_size(g_bb_w, g_bb_h);
                 }
                 pp_guest[npp] = v;
                 a[ai++] = (U)&pps[npp];
@@ -1507,6 +1592,16 @@ uint32_t m_SetDepthStencilSurface(CPU *c, ComObj *self, const ComMethod *m) {
     return (uint32_t)hr;
 }
 
+static inline bool is_pso_rs(uint32_t st) {
+    switch (st) {
+    case D3DRS_CULLMODE: case D3DRS_ZENABLE: case D3DRS_ZWRITEENABLE: case D3DRS_ZFUNC:
+    case D3DRS_ALPHABLENDENABLE: case D3DRS_SRCBLEND: case D3DRS_DESTBLEND: case D3DRS_BLENDOP:
+    case D3DRS_ALPHATESTENABLE: case D3DRS_ALPHAFUNC: case D3DRS_COLORWRITEENABLE: case D3DRS_STENCILENABLE:
+        return true;
+    default: return false;
+    }
+}
+
 uint32_t m_SetRenderState(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t st = M(1), val = M(2);
@@ -1515,6 +1610,7 @@ uint32_t m_SetRenderState(CPU *c, ComObj *self, const ComMethod *m) {
         if (g_scache.rs_valid[st] && g_scache.rs[st] == val) return D3D_OK;
         g_scache.rs[st] = val;
         g_scache.rs_valid[st] = 1;
+        if (is_pso_rs(st)) g_scache.pso_dirty = true;
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetRenderState((D3DRENDERSTATETYPE)st, val);
@@ -1527,10 +1623,13 @@ uint32_t m_SetSamplerState(CPU *c, ComObj *self, const ComMethod *m) {
     if (aniso > 0) {
         if (type == D3DSAMP_MAXANISOTROPY) val = (uint32_t)aniso;
         else if (type == D3DSAMP_MINFILTER && aniso > 1 && val == D3DTEXF_LINEAR) val = D3DTEXF_ANISOTROPIC;
-    } else if (g_gpu_is_mali && !g_hw_bc_support) {
-        // On midrange Mali (e.g. Mali-G57 MC2), clamp Auto AF to 1x to save texture unit bandwidth
+    }
+    if (g_gpu_is_mali && !g_hw_bc_support && aniso <= 1) {
+        // On midrange Mali (e.g. Mali-G57 MC2, 2 texture units), clamp AF to 1x and downgrade
+        // trilinear (2 tex cycles) to bilinear (1 tex cycle) for ~2x texture unit throughput.
         if (type == D3DSAMP_MAXANISOTROPY && val > 1u) val = 1u;
         else if (type == D3DSAMP_MINFILTER && val == D3DTEXF_ANISOTROPIC) val = D3DTEXF_LINEAR;
+        else if (type == D3DSAMP_MIPFILTER && val == D3DTEXF_LINEAR) val = D3DTEXF_POINT;
     }
     if (type == D3DSAMP_MIPMAPLODBIAS) {
         int bias_t = g_opt_mip_bias_tenths.load(std::memory_order_relaxed);
@@ -1583,6 +1682,7 @@ uint32_t m_SetVertexDeclaration(CPU *c, ComObj *self, const ComMethod *m) {
     g_scache.sync();
     if (g_scache.decl == g) return D3D_OK;
     g_scache.decl = g;
+    g_scache.pso_dirty = true;
     Wrap *w = unwrap_w(g);
     g_scache.decl_hash = w ? w->shader_hash : 0;
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
@@ -1597,6 +1697,7 @@ uint32_t m_SetFVF(CPU *c, ComObj *self, const ComMethod *m) {
     g_scache.fvf = fvf;
     g_scache.decl = 0;
     g_scache.decl_hash = 0;
+    g_scache.pso_dirty = true;
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetFVF(fvf);
 }
@@ -1607,6 +1708,7 @@ uint32_t m_SetVertexShader(CPU *c, ComObj *self, const ComMethod *m) {
     g_scache.sync();
     if (g_scache.vs == g) return D3D_OK;
     g_scache.vs = g;
+    g_scache.pso_dirty = true;
     Wrap *w = unwrap_w(g);
     g_scache.vs_hash = w ? w->shader_hash : 0;
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
@@ -1619,6 +1721,7 @@ uint32_t m_SetPixelShader(CPU *c, ComObj *self, const ComMethod *m) {
     g_scache.sync();
     if (g_scache.ps == g) return D3D_OK;
     g_scache.ps = g;
+    g_scache.pso_dirty = true;
     Wrap *w = unwrap_w(g);
     g_scache.ps_hash = w ? w->shader_hash : 0;
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
@@ -1670,18 +1773,14 @@ uint32_t m_SetVSConstF(CPU *c, ComObj *self, const ComMethod *m) {
     if (!src || !cnt) return D3D_OK;
     g_scache.sync();
     if (__builtin_expect(start + cnt <= 256u, 1)) {
-        bool all_valid = true;
-        for (uint32_t i = 0; i < cnt; i++) if (!g_scache.vs_c_valid[start + i]) { all_valid = false; break; }
-        if (all_valid && memcmp(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u) == 0)
+        if (D3D9StateCache::mask_all_set(g_scache.vs_c_mask, start, cnt) &&
+            memcmp(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u) == 0)
             return D3D_OK;
         memcpy(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u);
-        memset(&g_scache.vs_c_valid[start], 1, cnt);
+        D3D9StateCache::mask_set_range(g_scache.vs_c_mask, start, cnt);
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
-    uint64_t t0 = fast_ticks();
-    HRESULT hr = d->SetVertexShaderConstantF(start, src, cnt);
-    g_tk_d3d += fast_ticks() - t0;
-    return (uint32_t)hr;
+    return (uint32_t)d->SetVertexShaderConstantF(start, src, cnt);
 }
 
 uint32_t m_SetPSConstF(CPU *c, ComObj *self, const ComMethod *m) {
@@ -1691,18 +1790,14 @@ uint32_t m_SetPSConstF(CPU *c, ComObj *self, const ComMethod *m) {
     if (!src || !cnt) return D3D_OK;
     g_scache.sync();
     if (__builtin_expect(start + cnt <= 224u, 1)) {
-        bool all_valid = true;
-        for (uint32_t i = 0; i < cnt; i++) if (!g_scache.ps_c_valid[start + i]) { all_valid = false; break; }
-        if (all_valid && memcmp(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u) == 0)
+        if (D3D9StateCache::mask_all_set(g_scache.ps_c_mask, start, cnt) &&
+            memcmp(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u) == 0)
             return D3D_OK;
         memcpy(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u);
-        memset(&g_scache.ps_c_valid[start], 1, cnt);
+        D3D9StateCache::mask_set_range(g_scache.ps_c_mask, start, cnt);
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
-    uint64_t t0 = fast_ticks();
-    HRESULT hr = d->SetPixelShaderConstantF(start, src, cnt);
-    g_tk_d3d += fast_ticks() - t0;
-    return (uint32_t)hr;
+    return (uint32_t)d->SetPixelShaderConstantF(start, src, cnt);
 }
 
 uint32_t m_SetVSConstB(CPU *c, ComObj *self, const ComMethod *m) {
@@ -1859,6 +1954,16 @@ uint32_t m_EnumAdapterModes(CPU *c, ComObj *self, const ComMethod *m) {
     if (SUCCEEDED(hr) && out) memcpy(G2H(out), &dm, sizeof dm);
     return (uint32_t)hr;
 }
+uint32_t m_GetAdapterDisplayMode(CPU *c, ComObj *self, const ComMethod *m) {
+    (void)self; (void)m;
+    uint32_t out = M(2);
+    if (!out) return (uint32_t)D3DERR_INVALIDCALL;
+    wr32(out + 0, 1920u);
+    wr32(out + 4, 1080u);
+    wr32(out + 8, 60u);
+    wr32(out + 12, (uint32_t)D3DFMT_X8R8G8B8);
+    return D3D_OK;
+}
 uint32_t m_GetAdapterMonitor(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)self; (void)m; return 1; }
 
 uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
@@ -1871,8 +1976,15 @@ uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
         orig_win = (BOOL)rd32(gpp + 32);
         pp_in(gpp, &pp);
         if (!pp.hDeviceWindow) pp.hDeviceWindow = (HWND)(uintptr_t)(hwnd ? hwnd : 1u);
+        int ow = g_opt_res_w.load(std::memory_order_relaxed);
+        int oh = g_opt_res_h.load(std::memory_order_relaxed);
+        if (ow >= 320 && oh >= 240) {
+            pp.BackBufferWidth  = (UINT)ow;
+            pp.BackBufferHeight = (UINT)oh;
+        }
         if (pp.BackBufferWidth && pp.BackBufferHeight) {
             g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight;
+            sync_swapchain_surface_size(g_bb_w, g_bb_h);
         }
         LOGI("CreateDevice %ux%u fmt=%u msaa=%u depth=%d/%u flags=0x%x",
              pp.BackBufferWidth, pp.BackBufferHeight, (uint32_t)pp.BackBufferFormat,
@@ -2298,7 +2410,7 @@ const ComMethod d3d9_m[] = {
     UNK,
     FWD("RegisterSoftwareDevice", "p", 3), FWD("GetAdapterCount", "", 4), SPC("GetAdapterIdentifier", 4, m_GetAdapterIdentifier),
     SPC("GetAdapterModeCount", 3, m_GetAdapterModeCount), SPC("EnumAdapterModes", 5, m_EnumAdapterModes),
-    FWD("GetAdapterDisplayMode", "up", 8), FWD("CheckDeviceType", "uuuuu", 9), FWD("CheckDeviceFormat", "uuuuuu", 10),
+    SPC("GetAdapterDisplayMode", 3, m_GetAdapterDisplayMode), FWD("CheckDeviceType", "uuuuu", 9), FWD("CheckDeviceFormat", "uuuuuu", 10),
     FWD("CheckDeviceMultiSampleType", "uuuuup", 11), FWD("CheckDepthStencilMatch", "uuuuu", 12),
     FWD("CheckDeviceFormatConversion", "uuuu", 13), FWD("GetDeviceCaps", "uup", 14),
     SPC("GetAdapterMonitor", 2, m_GetAdapterMonitor), SPC("CreateDevice", 7, m_CreateDevice),
@@ -2457,6 +2569,112 @@ void dmc4_set_thermal_mode(int mode) {
     if (mode < 0) mode = 0;
     if (mode > 2) mode = 2;
     g_opt_thermal_mode.store(mode, std::memory_order_relaxed);
+}
+
+static bool write_dmc4_config_ini(const char *game_dir, int res_w, int res_h, bool apply_mali_low_gfx) {
+    if (!game_dir || !game_dir[0]) return false;
+    std::string cap = std::string(game_dir) + "/CAPCOM";
+    std::string sub = cap + "/DEVILMAYCRY4";
+    mkdir(cap.c_str(), 0755);
+    mkdir(sub.c_str(), 0755);
+    std::string path = sub + "/config.ini";
+
+    // Read existing config.ini lines (if any) so we preserve all other user settings
+    std::vector<std::string> lines;
+    if (FILE *f = fopen(path.c_str(), "rb")) {
+        char buf[512];
+        while (fgets(buf, sizeof buf, f)) {
+            std::string s(buf);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            lines.push_back(std::move(s));
+        }
+        fclose(f);
+    }
+
+    auto set_key = [&](const char *section, const char *key, const std::string &val) {
+        std::string sec_hdr = std::string("[") + section + "]";
+        std::string key_eq  = std::string(key) + "=";
+        int sec_idx = -1, next_sec = (int)lines.size();
+        for (int i = 0; i < (int)lines.size(); i++) {
+            if (lines[i] == sec_hdr) { sec_idx = i; continue; }
+            if (sec_idx >= 0 && !lines[i].empty() && lines[i][0] == '[') { next_sec = i; break; }
+        }
+        if (sec_idx < 0) {
+            if (!lines.empty() && !lines.back().empty()) lines.push_back("");
+            lines.push_back(sec_hdr);
+            lines.push_back(key_eq + val);
+            return;
+        }
+        for (int i = sec_idx + 1; i < next_sec; i++) {
+            if (lines[i].rfind(key_eq, 0) == 0) {
+                lines[i] = key_eq + val;
+                return;
+            }
+        }
+        lines.insert(lines.begin() + next_sec, key_eq + val);
+    };
+
+    if (res_w >= 320 && res_h >= 240) {
+        char rbuf[32];
+        snprintf(rbuf, sizeof rbuf, "%dx%d", res_w, res_h);
+        set_key("DISPLAY", "Resolution", rbuf);
+        set_key("DISPLAY", "VSYNC", "OFF");
+        set_key("DISPLAY", "FullScreen", "ON");
+    }
+    if (apply_mali_low_gfx) {
+        // Exact DMC4 Vanilla config.ini keys & enum strings verified from DevilMayCry4_DX9.exe
+        set_key("GRAPHICS", "MSAA",              "NONE");
+        set_key("GRAPHICS", "ShadowQuality",     "NONE");     // NONE | DEFAULT | HIGH
+        set_key("GRAPHICS", "MotionBlurQuality", "NONE");     // NONE | LOW | MEDIUM | HIGH
+        set_key("GRAPHICS", "TextureFilter",     "BILINEAR"); // BILINEAR | TRILINEAR | ANISOTROPIC4X..16X
+        set_key("GRAPHICS", "TextureDetail",     "MEDIUM");   // LOW | MEDIUM | HIGH
+        set_key("GRAPHICS", "HDR",               "LOW");      // LOW (8-bit ARGB8, half bandwidth) | MEDIUM | HIGH
+        set_key("GRAPHICS", "Lighting",          "LOW");      // LOW | MEDIUM | HIGH
+        set_key("GRAPHICS", "FilterQuality",     "LOW");      // LOW | HIGH
+        set_key("GRAPHICS", "EffectDetail",      "LOW");      // LOW | HIGH
+        set_key("GRAPHICS", "EffectQuality",     "LOW");      // LOW | HIGH
+        set_key("GRAPHICS", "EffectVolume",      "LOW");      // LOW | HIGH
+        set_key("GRAPHICS", "Quality",           "0");        // int 0..3 (0=Low)
+        set_key("GRAPHICS", "FrameRate",         "2");        // int 0..2 (2=Variable)
+        set_key("DISPLAY",  "VSYNC",             "OFF");
+        set_key("DISPLAY",  "FullScreen",        "ON");
+    }
+    if (lines.empty()) return false;
+
+    std::string tmp = path + ".tmp";
+    FILE *wf = fopen(tmp.c_str(), "wb");
+    if (!wf) return false;
+    for (const auto &l : lines) {
+        fwrite(l.data(), 1, l.size(), wf);
+        fwrite("\r\n", 1, 2, wf);
+    }
+    bool ok = (ferror(wf) == 0);
+    fclose(wf);
+    if (ok) {
+        rename(tmp.c_str(), path.c_str());
+        LOGI("Updated %s (res=%dx%d maliBoost=%d)", path.c_str(), res_w, res_h, apply_mali_low_gfx ? 1 : 0);
+        return true;
+    }
+    unlink(tmp.c_str());
+    return false;
+}
+
+void dmc4_set_resolution_preset(int w, int h) {
+    g_opt_res_w.store(w > 0 ? w : 0, std::memory_order_relaxed);
+    g_opt_res_h.store(h > 0 ? h : 0, std::memory_order_relaxed);
+}
+void dmc4_apply_config_ini(const char *game_dir, int w, int h, int mali_boost) {
+    if (w > 0 && h > 0) {
+        g_opt_res_w.store(w, std::memory_order_relaxed);
+        g_opt_res_h.store(h, std::memory_order_relaxed);
+    }
+    write_dmc4_config_ini(game_dir, w, h, mali_boost != 0);
+}
+void dmc4_apply_pending_config_ini(const char *game_dir) {
+    int w = g_opt_res_w.load(std::memory_order_relaxed);
+    int h = g_opt_res_h.load(std::memory_order_relaxed);
+    if (w >= 320 && h >= 240)
+        write_dmc4_config_ini(game_dir, w, h, false);
 }
 void dmc4_get_gpu_info(char *out, size_t cap) {
     if (!out || cap == 0) return;

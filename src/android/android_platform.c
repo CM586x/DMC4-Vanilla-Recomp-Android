@@ -43,9 +43,9 @@ void rt_cocoa_screen_pixels(int *w, int *h) { if (w) *w = scr_w; if (h) *h = scr
 void rt_auto_event(const char *what) { (void)what; }
 
 int rt_cocoa_display_modes(int *w, int *h, int max) {
-    static const int mw[] = {640, 800, 1024, 1280, 1366, 1600, 1920};
-    static const int mh[] = {480, 600,  768,  720,  768,  900, 1080};
-    int n = max < 7 ? max : 7;
+    static const int mw[] = {640, 640, 800, 854, 960, 1024, 1024, 1066, 1152, 1280, 1366, 1600, 1920};
+    static const int mh[] = {360, 480, 600, 480, 540,  576,  768,  600,  648,  720,  768,  900, 1080};
+    int n = max < 13 ? max : 13;
     for (int i = 0; i < n; i++) { w[i] = mw[i]; h[i] = mh[i]; }
     return n;
 }

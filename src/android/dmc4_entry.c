@@ -32,6 +32,9 @@ void dmc4_get_shader_progress(int *completed, int *total, int *compiled, int *is
 void dmc4_get_perf_snapshot(float out[12]);
 void dmc4_set_display_options(int fpsCap, int maxAniso, int mipBiasTenths, int asyncShaders);
 void dmc4_set_thermal_mode(int mode);
+void dmc4_set_resolution_preset(int w, int h);
+void dmc4_apply_config_ini(const char *game_dir, int w, int h, int mali_boost);
+void dmc4_apply_pending_config_ini(const char *game_dir);
 void dmc4_get_gpu_info(char *out, size_t cap);
 void dmc4_save_shader_cache_now(void);
 void dmc4_save_shader_cache_sync(void);
@@ -170,6 +173,7 @@ static void try_boot_game(void) {
     };
     snprintf(rt_cmdline, sizeof rt_cmdline, "\"%s\\%s\"", rt_game.win_dir, rt_game.exe);
     chdir(rt_game_dir);
+    dmc4_apply_pending_config_ini(rt_game_dir);
 
     g_started = 1;
     pthread_t th;
@@ -225,6 +229,18 @@ JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetTherma
     (void)env; (void)cls;
     rt_set_thermal_mode((int)mode);
     dmc4_set_thermal_mode((int)mode);
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetResolutionPreset(
+    JNIEnv *env, jclass cls, jint w, jint h, jboolean maliBoost) {
+    (void)env; (void)cls;
+    dmc4_set_resolution_preset((int)w, (int)h);
+    pthread_mutex_lock(&g_boot_mu);
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", g_chosen_dir);
+    pthread_mutex_unlock(&g_boot_mu);
+    if (dir[0] && (w > 0 || maliBoost))
+        dmc4_apply_config_ini(dir, (int)w, (int)h, maliBoost ? 1 : 0);
 }
 
 JNIEXPORT jstring JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeGetGpuInfo(

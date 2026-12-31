@@ -161,8 +161,7 @@
 +      if (bitCount < 32u) {
 +        auto bitIndexDef = m_builder.makeConstant(bitOff);
 +        auto bitCountDef = m_builder.makeConstant(bitCount);
- 
--      return m_builder.addBefore(ref, std::move(result));
++
 +        if (index) {
 +          auto scaled = m_builder.addBefore(ref, ir::Op::IMul(ir::ScalarType::eU32, index, bitCountDef));
 +          bitIndexDef = m_builder.addBefore(ref, ir::Op::IAdd(ir::ScalarType::eU32, bitIndexDef, scaled));
@@ -175,11 +174,21 @@
 +        result = m_builder.addBefore(ref, ir::Op::INe(ir::ScalarType::eBool, result, m_builder.makeConstant(0u)));
 +      else if (type != ir::ScalarType::eU32)
 +        result = m_builder.addBefore(ref, ir::Op::ConsumeAs(type, result));
-+
+ 
+-      return m_builder.addBefore(ref, std::move(result));
 +      return result;
      }
  
      dxbc_spv::ir::SsaDef loadAlphaTestArgs(dxbc_spv::ir::SsaDef ref) {
+@@ -1115,7 +1125,7 @@
+       dxbc_spv::sm3::Converter::Options options = { };
+       options.name = debugName.c_str();
+       options.includeDebugNames = true;
+-      options.fastFloatEmulation = m_options.d3d9FloatEmulation == D3D9FloatEmulation::Enabled;
++      options.fastFloatEmulation = m_options.d3d9FloatEmulation != D3D9FloatEmulation::Strict;
+       options.isSWVP = m_options.isSWVP && isVs;
+       options.forceDynamicTextureType = m_options.forceSamplerTypeSpecConstants && !isVs;
+ 
 --- a/src/d3d9/meson.build
 +++ b/src/d3d9/meson.build
 @@ -9,6 +9,7 @@
@@ -1227,6 +1236,36 @@
                uint32_t sc = w[idx + 3];
                if (sc == 6u) nPriv++;
                else if (sc == 2u) nUbo++;
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -1,7 +1,13 @@
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
++#ifdef __ANDROID__
++#include <unistd.h>
++#include <sys/syscall.h>
++#endif
+ 
+ namespace dxvk {
++
++  std::atomic<int32_t> g_dxvkSubmitTid = { 0 };
+   
+   DxvkSubmissionQueue::DxvkSubmissionQueue(DxvkDevice* device, const DxvkQueueCallback& callback)
+   : m_device        (device),
+@@ -130,6 +136,13 @@
+ 
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
++#ifdef __ANDROID__
++    g_dxvkSubmitTid.store(int32_t(syscall(SYS_gettid)), std::memory_order_release);
++    // Submit/present thread mainly waits on fences and invokes Vulkan submit ioctls;
++    // keep it at high priority on efficiency cores so 2-big-core SoCs (e.g. Dimensity 6020)
++    // dedicate both big cores exclusively to the game thread and dxvk-cs.
++    env::applyMobileThreadHint(env::ThreadAffinityHint::LittleCores, -2);
++#endif
+ 
+     uint64_t trackedSubmitId = 0u;
+     uint64_t trackedPresentId = 0u;
 --- a/src/dxvk/dxvk_shader.h
 +++ b/src/dxvk/dxvk_shader.h
 @@ -67,8 +67,11 @@
