@@ -1032,7 +1032,10 @@ static void trigger_async_autosave() {
     }).detach();
 }
 
+extern "C" void dmc4_hook_tick(void);
+
 static void on_frame_presented(uint64_t pres_ticks) {
+    dmc4_hook_tick();
     g_tk_pres += pres_ticks;
     int64_t frame_num = ++g_present_count;
 

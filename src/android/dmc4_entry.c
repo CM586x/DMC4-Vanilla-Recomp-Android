@@ -41,6 +41,17 @@ void dmc4_get_gpu_info(char *out, size_t cap);
 void dmc4_save_shader_cache_now(void);
 void dmc4_save_shader_cache_sync(void);
 void dmc4_clear_shader_cache(void);
+void dmc4_mods_init(const char *game_dir);
+void dmc4_mods_rescan(void);
+void dmc4_mods_list_str(char *out, size_t cap);
+void dmc4_mods_set_enabled(const char *name, int enabled);
+void dmc4_hook_set_ready(int ready);
+void dmc4_hook_set_options(int sprint_mode, int speed_pct,
+                           int god_mode, int inf_dt, int super_char,
+                           int max_exceed, int max_rg_pandora,
+                           int inf_air_hike, int enemy_no_death);
+void dmc4_hook_trigger_action(int action);
+void dmc4_hook_get_status(char *out, size_t cap);
 extern int (*rt_segv_hook)(void *addr);
 extern char rt_cmdline[1024];
 
@@ -138,6 +149,7 @@ static void *dmc4_boot_thread(void *arg) {
     setpriority(PRIO_PROCESS, 0, -4);
     rt_segv_hook = dmc4_handle_dirty_page_fault;
     rt_init(g_orig_path);
+    dmc4_hook_set_ready(1);
     rt_run();
     LOGI("rt_run returned");
     return NULL;
@@ -175,6 +187,7 @@ static void try_boot_game(void) {
     };
     snprintf(rt_cmdline, sizeof rt_cmdline, "\"%s\\%s\"", rt_game.win_dir, rt_game.exe);
     chdir(rt_game_dir);
+    dmc4_mods_init(rt_game_dir);
     dmc4_apply_pending_config_ini(rt_game_dir);
 
     g_started = 1;
@@ -196,8 +209,64 @@ JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetGameDi
         pthread_mutex_unlock(&g_boot_mu);
         (*env)->ReleaseStringUTFChars(env, jpath, s);
         LOGI("Selected game folder: %s", g_chosen_dir);
+        dmc4_mods_init(g_chosen_dir);
         try_boot_game();
     }
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetHookOptions(
+    JNIEnv *env, jclass cls, jint sprintMode, jint gameSpeedPct,
+    jboolean godMode, jboolean infDt, jboolean superChar,
+    jboolean maxExceed, jboolean maxRgPandora,
+    jboolean infAirHike, jboolean enemyNoDeath) {
+    (void)env; (void)cls;
+    dmc4_hook_set_options((int)sprintMode, (int)gameSpeedPct,
+                          godMode ? 1 : 0, infDt ? 1 : 0, superChar ? 1 : 0,
+                          maxExceed ? 1 : 0, maxRgPandora ? 1 : 0,
+                          infAirHike ? 1 : 0, enemyNoDeath ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeHookAction(
+    JNIEnv *env, jclass cls, jint action) {
+    (void)env; (void)cls;
+    dmc4_hook_trigger_action((int)action);
+}
+
+JNIEXPORT jstring JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeGetHookStatus(
+    JNIEnv *env, jclass cls) {
+    (void)cls;
+    char buf[256] = { 0 };
+    dmc4_hook_get_status(buf, sizeof buf);
+    return (*env)->NewStringUTF(env, buf);
+}
+
+JNIEXPORT jstring JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeGetModsList(
+    JNIEnv *env, jclass cls) {
+    (void)cls;
+    char *buf = (char *)malloc(32768);
+    if (!buf) return (*env)->NewStringUTF(env, "");
+    buf[0] = 0;
+    dmc4_mods_list_str(buf, 32768);
+    jstring res = (*env)->NewStringUTF(env, buf);
+    free(buf);
+    return res;
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetModEnabled(
+    JNIEnv *env, jclass cls, jstring jname, jboolean enabled) {
+    (void)cls;
+    if (!jname) return;
+    const char *s = (*env)->GetStringUTFChars(env, jname, NULL);
+    if (s) {
+        dmc4_mods_set_enabled(s, enabled ? 1 : 0);
+        (*env)->ReleaseStringUTFChars(env, jname, s);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeRescanMods(
+    JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    dmc4_mods_rescan();
 }
 
 JNIEXPORT jfloat JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeGetFps(JNIEnv *env, jclass cls) {

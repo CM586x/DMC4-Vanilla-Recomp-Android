@@ -65,6 +65,14 @@ public class MainActivity extends NativeActivity {
     public static native String nativeGetPrepError();
     public static native boolean nativePollPhysicalGamepad();
     public static native void nativeSetGamepadTuning(float camSens, boolean invertCamY, float deadzone);
+    public static native void nativeSetHookOptions(int sprintMode, int gameSpeedPct,
+        boolean godMode, boolean infDt, boolean superChar,
+        boolean maxExceed, boolean maxRgPandora, boolean infAirHike, boolean enemyNoDeath);
+    public static native void nativeHookAction(int action);
+    public static native String nativeGetHookStatus();
+    public static native String nativeGetModsList();
+    public static native void nativeSetModEnabled(String name, boolean enabled);
+    public static native void nativeRescanMods();
 
     private static final String TAG = "DMC4Recomp";
     private static final int REQ_TREE = 1001;
@@ -103,6 +111,21 @@ public class MainActivity extends NativeActivity {
     private static final String KEY_CAM_DRAG_SPEED = "ctrl_cam_drag_pct"; // 50..500 (Screen Drag speed)
     private static final String KEY_INVERT_CAM_Y = "ctrl_invert_y";
     private static final String KEY_DEADZONE = "ctrl_deadzone_pct";   // 0..25
+
+    // DMC4Hook / Trainer prefs
+    private static final String KEY_HOOK_SPRINT = "hook_sprint_mode";      // 0=Vanilla, 1=Fast(SE), 2=Ultra, 3=Instant
+    private static final String KEY_HOOK_SPEED = "hook_speed_pct";         // 100, 120, 135, 150, 175, 200
+    private static final String KEY_HOOK_GOD = "hook_god_mode";
+    private static final String KEY_HOOK_INF_DT = "hook_inf_dt";
+    private static final String KEY_HOOK_SUPER = "hook_super_char";
+    private static final String KEY_HOOK_EXCEED = "hook_max_exceed";
+    private static final String KEY_HOOK_RGPAND = "hook_max_rg_pandora";
+    private static final String KEY_HOOK_AIRHIKE = "hook_inf_air_hike";
+    private static final String KEY_HOOK_DUMMY = "hook_enemy_no_death";
+
+    private static final String[] SPRINT_LABELS = new String[] { "Vanilla", "Fast (SE)", "Ultra Fast", "Instant" };
+    private static final int[] SPEED_VALUES = new int[] { 100, 120, 135, 150, 175, 200 };
+    private static final String[] SPEED_LABELS = new String[] { "1.0x", "1.2x", "1.35x", "1.5x", "1.75x", "2.0x" };
 
     private static final int[] FPS_VALUES = new int[] { 30, 40, 45, 50, 60, 120, 0 };
     private static final String[] FPS_LABELS = new String[] { "30", "40", "45", "50", "60", "120", "Max" };
@@ -144,11 +167,11 @@ public class MainActivity extends NativeActivity {
     private ProgressBar shaderHudBar;
     private long shaderHudHideAtMs = 0L;
 
-    // Unified 4-Tab Menu
+    // Unified 5-Tab Menu
     private FrameLayout menuBackdrop;
     private TextView menuStatusChip;
-    private Button[] tabBtns = new Button[4];
-    private LinearLayout[] tabPages = new LinearLayout[4];
+    private Button[] tabBtns = new Button[5];
+    private LinearLayout[] tabPages = new LinearLayout[5];
     private int activeTab = 0;
     private LinearLayout editBar;
 
@@ -202,7 +225,17 @@ public class MainActivity extends NativeActivity {
     private TextView scaleLabel;
     private SeekBar scaleSeek;
 
-    // Tab 3: System UI
+    // Tab 3: Hook & Mods UI
+    private TextView hookStatusText;
+    private Button[] hookSprintBtns = new Button[SPRINT_LABELS.length];
+    private TextView hookSprintNoteText;
+    private Button[] hookSpeedBtns = new Button[SPEED_VALUES.length];
+    private TextView hookSpeedNoteText;
+    private CheckBox hookGodCb, hookInfDtCb, hookSuperCb, hookExceedCb, hookRgPandCb, hookAirHikeCb, hookDummyCb;
+    private TextView modsPathText;
+    private LinearLayout modsListContainer;
+
+    // Tab 4: System UI
     private TextView sysInfoText;
 
     // State
@@ -234,6 +267,17 @@ public class MainActivity extends NativeActivity {
     private int camDragSpeedPct = 150;
     private boolean invertCamY = false;
     private int deadzonePct = 8;
+
+    // DMC4Hook state
+    private int hookSprintMode = 0;
+    private int hookSpeedPct = 100;
+    private boolean hookGodMode = false;
+    private boolean hookInfDt = false;
+    private boolean hookSuperChar = false;
+    private boolean hookMaxExceed = false;
+    private boolean hookMaxRgPand = false;
+    private boolean hookInfAirHike = false;
+    private boolean hookEnemyNoDeath = false;
 
     private float lastBattTempC = 0f;
     private long lastTempPollMs = 0L;
@@ -298,6 +342,7 @@ public class MainActivity extends NativeActivity {
                         menuStatusChip.setText(String.format(Locale.US, "%s%.1f FPS%s", res, fps, tStr));
                     }
                     updateSystemInfo(snap);
+                    updateHookStatusUi();
                 }
 
                 // Auto-hide touch overlay if physical gamepad is used
@@ -452,6 +497,17 @@ public class MainActivity extends NativeActivity {
         invertCamY = sp.getBoolean(KEY_INVERT_CAM_Y, false);
         deadzonePct = Math.max(0, Math.min(25, sp.getInt(KEY_DEADZONE, 8)));
 
+        hookSprintMode = Math.max(0, Math.min(SPRINT_LABELS.length - 1, sp.getInt(KEY_HOOK_SPRINT, 0)));
+        hookSpeedPct = sp.getInt(KEY_HOOK_SPEED, 100);
+        if (!inArray(hookSpeedPct, SPEED_VALUES)) hookSpeedPct = 100;
+        hookGodMode = sp.getBoolean(KEY_HOOK_GOD, false);
+        hookInfDt = sp.getBoolean(KEY_HOOK_INF_DT, false);
+        hookSuperChar = sp.getBoolean(KEY_HOOK_SUPER, false);
+        hookMaxExceed = sp.getBoolean(KEY_HOOK_EXCEED, false);
+        hookMaxRgPand = sp.getBoolean(KEY_HOOK_RGPAND, false);
+        hookInfAirHike = sp.getBoolean(KEY_HOOK_AIRHIKE, false);
+        hookEnemyNoDeath = sp.getBoolean(KEY_HOOK_DUMMY, false);
+
         applyWindowFlags();
         pushAllNativeOptions();
 
@@ -537,6 +593,9 @@ public class MainActivity extends NativeActivity {
             nativeSetDisplayOptions(fpsCap, gfxAniso, gfxMipBias, asyncShaders);
             nativeSetAudioVolume(audioVolPct / 100f);
             nativeSetGamepadTuning(camSensPct / 100f, invertCamY, deadzonePct / 100f);
+            nativeSetHookOptions(hookSprintMode, hookSpeedPct,
+                hookGodMode, hookInfDt, hookSuperChar,
+                hookMaxExceed, hookMaxRgPand, hookInfAirHike, hookEnemyNoDeath);
         } catch (Throwable ignored) {}
     }
 
@@ -744,20 +803,20 @@ public class MainActivity extends NativeActivity {
         header.addView(closeX, xlp);
         outerCard.addView(header);
 
-        // ---- 4-Tab Bar ----
+        // ---- 5-Tab Bar ----
         LinearLayout tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setPadding(0, 0, 0, dp(8));
-        String[] tabNames = new String[] { "Performance", "Visuals & Audio", "Controls", "System" };
-        for (int i = 0; i < 4; i++) {
+        String[] tabNames = new String[] { "Perf", "Visual", "Controls", "Hook/Mods", "System" };
+        for (int i = 0; i < 5; i++) {
             final int idx = i;
             Button tb = makeSmallBtn(tabNames[i], COL_TAB_OFF);
-            tb.setTextSize(11.5f);
+            tb.setTextSize(11f);
             tb.setTypeface(Typeface.DEFAULT_BOLD);
             tb.setOnClickListener(v -> selectTab(idx));
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, i == 1 ? 1.2f : 1f);
-            if (i > 0) tlp.leftMargin = dp(5);
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, i == 3 ? 1.25f : 1f);
+            if (i > 0) tlp.leftMargin = dp(4);
             tabBtns[i] = tb;
             tabBar.addView(tb, tlp);
         }
@@ -776,8 +835,9 @@ public class MainActivity extends NativeActivity {
         tabPages[0] = buildPerformanceTab();
         tabPages[1] = buildVisualsAudioTab();
         tabPages[2] = buildControlsTab();
-        tabPages[3] = buildSystemTab();
-        for (int i = 0; i < 4; i++) {
+        tabPages[3] = buildHookModsTab();
+        tabPages[4] = buildSystemTab();
+        for (int i = 0; i < 5; i++) {
             tabContainer.addView(tabPages[i], new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
@@ -789,7 +849,7 @@ public class MainActivity extends NativeActivity {
         outerCard.addView(scroll, scrollLp);
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-            dp(468), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+            dp(492), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
         cardLp.topMargin = dp(12);
         cardLp.bottomMargin = dp(12);
         menuBackdrop.addView(outerCard, cardLp);
@@ -1484,6 +1544,295 @@ public class MainActivity extends NativeActivity {
         return page;
     }
 
+    private LinearLayout buildHookModsTab() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(2), 0, dp(10));
+
+        // Live DMC4Hook status banner
+        hookStatusText = new TextView(this);
+        hookStatusText.setText("DMC4Hook: Waiting for game boot...");
+        hookStatusText.setTextColor(0xFF81D4FA);
+        hookStatusText.setTextSize(11.5f);
+        hookStatusText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        hookStatusText.setPadding(dp(10), dp(7), dp(10), dp(7));
+        hookStatusText.setBackground(roundBg(COL_PANEL_BG, 8, 0x4481D4FA, 1));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(4);
+        page.addView(hookStatusText, stLp);
+
+        // ---- Fast Sprint / Speed Delay (Nero & Dante) ----
+        page.addView(makeSectionLabel("Nero / Dante Sprint (Speed) Delay — Live"));
+        LinearLayout sprintRow = new LinearLayout(this);
+        sprintRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < SPRINT_LABELS.length; i++) {
+            final int mode = i;
+            Button b = makeSmallBtn(SPRINT_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                hookSprintMode = mode;
+                saveAndPushHookOptions();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            hookSprintBtns[i] = b;
+            sprintRow.addView(b, lp);
+        }
+        page.addView(sprintRow);
+        hookSprintNoteText = makeSubNote("");
+        page.addView(hookSprintNoteText);
+
+        // ---- Custom Game Speed / Turbo ----
+        page.addView(makeSectionLabel("Game Speed / Custom Turbo — Live"));
+        LinearLayout speedRow = new LinearLayout(this);
+        speedRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < SPEED_VALUES.length; i++) {
+            final int spd = SPEED_VALUES[i];
+            Button b = makeSmallBtn(SPEED_LABELS[i], COL_BTN_OFF);
+            b.setTextSize(11f);
+            b.setOnClickListener(v -> {
+                hookSpeedPct = spd;
+                saveAndPushHookOptions();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            hookSpeedBtns[i] = b;
+            speedRow.addView(b, lp);
+        }
+        page.addView(speedRow);
+        hookSpeedNoteText = makeSubNote("");
+        page.addView(hookSpeedNoteText);
+
+        // ---- DMC4Hook Combat / Trainer Toggles ----
+        page.addView(makeSectionLabel("DMC4Hook Trainer Toggles — Live"));
+
+        hookGodCb = makeCheckBox("God Mode (Invincible + Full HP)", hookGodMode);
+        hookGodCb.setOnCheckedChangeListener((btn, checked) -> { hookGodMode = checked; saveAndPushHookOptions(); });
+        page.addView(hookGodCb);
+
+        hookInfDtCb = makeCheckBox("Infinite Devil Trigger", hookInfDt);
+        hookInfDtCb.setOnCheckedChangeListener((btn, checked) -> { hookInfDt = checked; saveAndPushHookOptions(); });
+        page.addView(hookInfDtCb);
+
+        hookSuperCb = makeCheckBox("Super Character (Super Nero / Super Dante)", hookSuperChar);
+        hookSuperCb.setOnCheckedChangeListener((btn, checked) -> { hookSuperChar = checked; saveAndPushHookOptions(); });
+        page.addView(hookSuperCb);
+
+        hookExceedCb = makeCheckBox("Nero: Max Exceed Lv.3 (Always MAX-Act)", hookMaxExceed);
+        hookExceedCb.setOnCheckedChangeListener((btn, checked) -> { hookMaxExceed = checked; saveAndPushHookOptions(); });
+        page.addView(hookExceedCb);
+
+        hookRgPandCb = makeCheckBox("Dante: Max Royal Guard & Pandora Gauge", hookMaxRgPand);
+        hookRgPandCb.setOnCheckedChangeListener((btn, checked) -> { hookMaxRgPand = checked; saveAndPushHookOptions(); });
+        page.addView(hookRgPandCb);
+
+        hookAirHikeCb = makeCheckBox("Infinite Air Hike / Air Tricks", hookInfAirHike);
+        hookAirHikeCb.setOnCheckedChangeListener((btn, checked) -> { hookInfAirHike = checked; saveAndPushHookOptions(); });
+        page.addView(hookAirHikeCb);
+
+        hookDummyCb = makeCheckBox("Training Dummy (Enemies Never Die)", hookEnemyNoDeath);
+        hookDummyCb.setOnCheckedChangeListener((btn, checked) -> { hookEnemyNoDeath = checked; saveAndPushHookOptions(); });
+        page.addView(hookDummyCb);
+
+        // ---- One-Shot Quick Actions ----
+        page.addView(makeSectionLabel("Quick Actions"));
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button orbsBtn = makeSmallBtn("+100K Orbs", 0xFF8E24AA);
+        orbsBtn.setOnClickListener(v -> {
+            try { nativeHookAction(1); } catch (Throwable ignored) {}
+            Toast.makeText(this, "+100,000 Red Orbs added!", Toast.LENGTH_SHORT).show();
+        });
+        actRow.addView(orbsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button soulsBtn = makeSmallBtn("+100K Souls", 0xFF1565C0);
+        LinearLayout.LayoutParams solp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        solp.leftMargin = dp(5);
+        soulsBtn.setOnClickListener(v -> {
+            try { nativeHookAction(2); } catch (Throwable ignored) {}
+            Toast.makeText(this, "+100,000 Proud Souls added!", Toast.LENGTH_SHORT).show();
+        });
+        actRow.addView(soulsBtn, solp);
+
+        Button healBtn = makeSmallBtn("Full HP + DT", 0xFF2E7D32);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hlp.leftMargin = dp(5);
+        healBtn.setOnClickListener(v -> {
+            try { nativeHookAction(3); } catch (Throwable ignored) {}
+            Toast.makeText(this, "HP & Devil Trigger refilled!", Toast.LENGTH_SHORT).show();
+        });
+        actRow.addView(healBtn, hlp);
+        page.addView(actRow);
+
+        Button resetHookBtn = makeSmallBtn("Disable All Cheats & Reset Speed", 0xFF455A64);
+        LinearLayout.LayoutParams rhlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rhlp.topMargin = dp(6);
+        resetHookBtn.setOnClickListener(v -> {
+            hookSprintMode = 0;
+            hookSpeedPct = 100;
+            hookGodMode = false;
+            hookInfDt = false;
+            hookSuperChar = false;
+            hookMaxExceed = false;
+            hookMaxRgPand = false;
+            hookInfAirHike = false;
+            hookEnemyNoDeath = false;
+            if (hookGodCb != null) hookGodCb.setChecked(false);
+            if (hookInfDtCb != null) hookInfDtCb.setChecked(false);
+            if (hookSuperCb != null) hookSuperCb.setChecked(false);
+            if (hookExceedCb != null) hookExceedCb.setChecked(false);
+            if (hookRgPandCb != null) hookRgPandCb.setChecked(false);
+            if (hookAirHikeCb != null) hookAirHikeCb.setChecked(false);
+            if (hookDummyCb != null) hookDummyCb.setChecked(false);
+            saveAndPushHookOptions();
+            refreshAllMenuUi();
+            Toast.makeText(this, "All DMC4Hook tweaks reset to Vanilla", Toast.LENGTH_SHORT).show();
+        });
+        page.addView(resetHookBtn, rhlp);
+
+        // ---- Non-Destructive PC Mod Manager ----
+        View div = new View(this);
+        div.setBackgroundColor(0x33FFFFFF);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        dlp.topMargin = dp(12);
+        dlp.bottomMargin = dp(4);
+        page.addView(div, dlp);
+
+        page.addView(makeSectionLabel("PC Asset Mods (Non-Destructive Overlay)"));
+        modsPathText = makeSubNote("Folder: <game_dir>/mods/<ModName>/nativePC/...");
+        page.addView(modsPathText);
+
+        LinearLayout modActRow = new LinearLayout(this);
+        modActRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams malp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        malp.topMargin = dp(4);
+        malp.bottomMargin = dp(6);
+
+        Button rescanBtn = makeSmallBtn("Rescan mods/", 0xFF00695C);
+        rescanBtn.setOnClickListener(v -> {
+            try { nativeRescanMods(); } catch (Throwable ignored) {}
+            rebuildModsListUi();
+            Toast.makeText(this, "Mods folder rescanned", Toast.LENGTH_SHORT).show();
+        });
+        modActRow.addView(rescanBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button restartModsBtn = makeSmallBtn("Restart to Apply Mods", 0xFFE65100);
+        LinearLayout.LayoutParams rmlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f);
+        rmlp.leftMargin = dp(6);
+        restartModsBtn.setOnClickListener(v -> {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            restartApp();
+        });
+        modActRow.addView(restartModsBtn, rmlp);
+        page.addView(modActRow, malp);
+
+        modsListContainer = new LinearLayout(this);
+        modsListContainer.setOrientation(LinearLayout.VERTICAL);
+        page.addView(modsListContainer);
+
+        return page;
+    }
+
+    private void saveAndPushHookOptions() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putInt(KEY_HOOK_SPRINT, hookSprintMode)
+            .putInt(KEY_HOOK_SPEED, hookSpeedPct)
+            .putBoolean(KEY_HOOK_GOD, hookGodMode)
+            .putBoolean(KEY_HOOK_INF_DT, hookInfDt)
+            .putBoolean(KEY_HOOK_SUPER, hookSuperChar)
+            .putBoolean(KEY_HOOK_EXCEED, hookMaxExceed)
+            .putBoolean(KEY_HOOK_RGPAND, hookMaxRgPand)
+            .putBoolean(KEY_HOOK_AIRHIKE, hookInfAirHike)
+            .putBoolean(KEY_HOOK_DUMMY, hookEnemyNoDeath)
+            .apply();
+        try {
+            nativeSetHookOptions(hookSprintMode, hookSpeedPct,
+                hookGodMode, hookInfDt, hookSuperChar,
+                hookMaxExceed, hookMaxRgPand, hookInfAirHike, hookEnemyNoDeath);
+        } catch (Throwable ignored) {}
+    }
+
+    private void updateHookStatusUi() {
+        if (hookStatusText == null) return;
+        try {
+            String st = nativeGetHookStatus();
+            if (st != null && !st.isEmpty()) hookStatusText.setText(st);
+        } catch (Throwable ignored) {}
+    }
+
+    private void rebuildModsListUi() {
+        if (modsListContainer == null) return;
+        modsListContainer.removeAllViews();
+        String dir = getSavedDir();
+        if (modsPathText != null) {
+            modsPathText.setText("Folder: " + (dir.isEmpty() ? "<game_dir>" : dir) + "/mods/");
+        }
+        String raw = "";
+        try {
+            String s = nativeGetModsList();
+            if (s != null) raw = s;
+        } catch (Throwable ignored) {}
+
+        String[] lines = raw.split("\n");
+        int count = 0;
+        for (String line : lines) {
+            if (line == null || line.trim().isEmpty()) continue;
+            String[] parts = line.split("\\|", 3);
+            if (parts.length < 2) continue;
+            boolean enabled = "1".equals(parts[0]);
+            final String modName = parts[1];
+            String filesStr = (parts.length >= 3) ? (parts[2] + " files") : "";
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(8), dp(4), dp(10), dp(4));
+            row.setBackground(roundBg(COL_PANEL_BG, 7, enabled ? 0x6681D4FA : 0x22FFFFFF, 1));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(5);
+
+            CheckBox cb = makeCheckBox(modName, enabled);
+            cb.setTextSize(12.5f);
+            cb.setOnCheckedChangeListener((btn, checked) -> {
+                try { nativeSetModEnabled(modName, checked); } catch (Throwable ignored) {}
+                row.setBackground(roundBg(COL_PANEL_BG, 7, checked ? 0x6681D4FA : 0x22FFFFFF, 1));
+                Toast.makeText(this,
+                    modName + (checked ? " enabled" : " disabled") + " — restart app to reload assets",
+                    Toast.LENGTH_SHORT).show();
+            });
+            row.addView(cb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView badge = new TextView(this);
+            badge.setText(filesStr);
+            badge.setTextColor(0xFF9EAAB8);
+            badge.setTextSize(10.5f);
+            row.addView(badge);
+
+            modsListContainer.addView(row, rlp);
+            count++;
+        }
+
+        if (count == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("No mods found yet.\n\nTo install PC mods (Fluffy Mod Manager / Nexus):\n" +
+                "1. Extract mod folder into:\n   " + (dir.isEmpty() ? "<game_folder>" : dir) + "/mods/<ModName>/nativePC/...\n" +
+                "   (or mods/<ModName>/rom/...)\n" +
+                "2. Tap 'Rescan mods/', check the mod, and tap Restart.\n" +
+                "Original base files in nativePC/ are never touched!");
+            empty.setTextColor(0xFFB0BEC5);
+            empty.setTextSize(11f);
+            empty.setPadding(dp(10), dp(8), dp(10), dp(8));
+            empty.setBackground(roundBg(COL_PANEL_BG, 8, 0x33FFFFFF, 1));
+            modsListContainer.addView(empty);
+        }
+    }
+
     private LinearLayout buildSystemTab() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -1589,7 +1938,7 @@ public class MainActivity extends NativeActivity {
 
     private void selectTab(int idx) {
         activeTab = idx;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             boolean sel = (i == idx);
             if (tabPages[i] != null) tabPages[i].setVisibility(sel ? View.VISIBLE : View.GONE);
             if (tabBtns[i] != null) {
@@ -1599,6 +1948,9 @@ public class MainActivity extends NativeActivity {
             }
         }
         if (idx == 3) {
+            updateHookStatusUi();
+            rebuildModsListUi();
+        } else if (idx == 4) {
             float[] snap = null;
             try { snap = nativeGetPerfSnapshot(); } catch (Throwable ignored) {}
             updateSystemInfo(snap);
@@ -1690,6 +2042,20 @@ public class MainActivity extends NativeActivity {
         if (deadzoneLabel != null) deadzoneLabel.setText("Stick Deadzone: " + deadzonePct + "%");
         if (opacityLabel != null) opacityLabel.setText("Touch Opacity: " + Math.round(ctrlOpacity * 100f) + "%");
         if (scaleLabel != null) scaleLabel.setText("Touch Button Size: " + Math.round(ctrlScale * 100f) + "%");
+
+        // Hook / Mods tab controls
+        for (int i = 0; i < SPRINT_LABELS.length; i++) styleToggleBtn(hookSprintBtns[i], hookSprintMode == i);
+        if (hookSprintNoteText != null) {
+            if (hookSprintMode == 0) hookSprintNoteText.setText("Vanilla: Original ~2-3s running windup before Speed activates.");
+            else if (hookSprintMode == 1) hookSprintNoteText.setText("Fast (SE): 25% of vanilla delay (~0.5s) — snappy DMC4 SE sprint + unlocks Speed skill.");
+            else if (hookSprintMode == 2) hookSprintNoteText.setText("Ultra Fast: 10% of vanilla delay (~0.2s) — kicks into Speed almost right away + unlocks Speed skill.");
+            else hookSprintNoteText.setText("Instant: Activates Speed sprint immediately (~2 frames) in & out of combat + unlocks Speed skill!");
+        }
+        for (int i = 0; i < SPEED_VALUES.length; i++) styleToggleBtn(hookSpeedBtns[i], hookSpeedPct == SPEED_VALUES[i]);
+        if (hookSpeedNoteText != null) {
+            if (hookSpeedPct == 100) hookSpeedNoteText.setText("1.0x: Default game speed (respects in-game Turbo Mode setting).");
+            else hookSpeedNoteText.setText(String.format(Locale.US, "%.2fx Custom Turbo: Faster combat via native sWorkRate (cutscenes & menus stay normal speed).", hookSpeedPct / 100f));
+        }
     }
 
     private void openMenu() {

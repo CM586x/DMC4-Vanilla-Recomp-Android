@@ -90,6 +90,9 @@ static void ansi_to_utf8(const char *in, char *out, size_t n) {
     }
     out[o] = 0;
 }
+// Optional non-destructive mod overlay hook (returns 1 and fills `out` if a mod overrides `host_path`)
+int (*rt_mod_resolve_hook)(const char *host_path, char *out, size_t n) = NULL;
+
 // The game opens files relative to its folder (nativePC\...), and its saves through SHGetFolderPath; drive
 // letters map to the game folder (C:\ -> /) only for absolute paths the game built from GetCurrentDirectory.
 const char *rt_host_path(const char *win, char *out, size_t n) {
@@ -104,5 +107,11 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
     if (s) { for (; *s && k + 1 < sizeof tmp; s++) tmp[k++] = *s; tmp[k] = 0; }
     for (char *p = tmp; *p; p++) if (*p == '\\') *p = '/';
     ansi_to_utf8(tmp, out, n);
+    if (rt_mod_resolve_hook) {
+        char mod_out[1024];
+        if (rt_mod_resolve_hook(out, mod_out, sizeof mod_out)) {
+            snprintf(out, n, "%s", mod_out);
+        }
+    }
     return out;
 }

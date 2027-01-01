@@ -58,6 +58,10 @@ done
 
 "$NDK_CC" $OPT_FLAGS -Iframework/win32/runtime -I"$NDK/sources/android/native_app_glue" \
   -c src/android/android_platform.c -o build/android_dmc4/android_platform.o
+"$NDK_CC" $OPT_FLAGS -Iframework/win32/runtime \
+  -c src/android/dmc4_mods.c -o build/android_dmc4/dmc4_mods.o
+"$NDK_CC" $OPT_FLAGS -Iframework/win32/runtime \
+  -c src/android/dmc4_hook.c -o build/android_dmc4/dmc4_hook.o
 "$NDK_CC" -O3 -fno-math-errno -ffp-contract=fast -fPIC -DRT_TSO=0 -DRT_NO_D3D9_BRIDGE \
   -Iframework/win32/runtime -I"$NDK/sources/android/native_app_glue" \
   -c src/android/dmc4_entry.c -o build/android_dmc4/dmc4_entry.o
@@ -67,7 +71,7 @@ done
   -Iframework/win32/runtime -I"$DXVK_SRC/include" -I"$DXVK_SRC/include/native/windows" -I"$DXVK_SRC/include/native/directx" \
   -Wno-unused-parameter -Wno-missing-field-initializers -Wno-extern-c-compat \
   -c src/android/d3d9_bridge_android.cpp -o build/android_dmc4/d3d9_bridge_android.o
-echo "  [dmc4 ok] platform, entry, native_app_glue, d3d9_bridge_android"
+echo "  [dmc4 ok] platform, mods, hook, entry, native_app_glue, d3d9_bridge_android"
 
 echo "[3/5] Linking libdmc4vanilla.so (ThinLTO + hidden visibility, zero internal PLT)..."
 "$NDK_CXX" -shared -static-libstdc++ -fuse-ld=lld -flto=thin \
