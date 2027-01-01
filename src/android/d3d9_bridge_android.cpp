@@ -81,6 +81,8 @@ static bool g_hw_bc_support   = true;
 static bool g_hw_astc_support = false;
 static bool g_hw_eac_support  = false;
 static bool g_gpu_is_mali     = false;
+static bool g_gpu_is_turnip   = false;
+static bool g_recording_stateblock = false;
 static char g_gpu_info_str[256] = "Probing Vulkan GPU...";
 static std::mutex g_gpu_info_mu;
 
@@ -735,6 +737,8 @@ static void probe_vulkan_gpu() {
             g_gpu_is_mali = (props.vendorID == 0x13B5u) ||
                             (strstr(props.deviceName, "Mali") != nullptr) ||
                             (strstr(props.deviceName, "Immortalis") != nullptr);
+            g_gpu_is_turnip = (strstr(props.deviceName, "Turnip") != nullptr) ||
+                              (strstr(props.deviceName, "turnip") != nullptr);
             uint32_t maj = VK_API_VERSION_MAJOR(props.apiVersion);
             uint32_t min = VK_API_VERSION_MINOR(props.apiVersion);
             const char *bc_tag = g_hw_bc_support ? "HW BC"
@@ -792,6 +796,11 @@ static PFN_Create9 load_dxvk_d3d9() {
     int comp_threads = (tmode == 0 || warm_cache) ? 2 : ((g_gpu_is_mali && hybrid_cpu) ? 3 : (tmode == 2 ? 4 : 3));
     int max_latency  = (tmode == 0) ? 1 : (g_gpu_is_mali ? 3 : 2);
 
+    // Proprietary ARM Mali (and older Qualcomm) drivers have descriptor-aliasing bugs with
+    // vkUpdateDescriptorSetWithTemplate (flickering/ghosting/corrupted textures across draws);
+    // keep False on proprietary drivers just like DXVK's own default and our DMC4 SE bridge.
+    const char *upd_tpl = g_gpu_is_turnip ? "True" : "False";
+
     char dxvk_cfg[768];
     snprintf(dxvk_cfg, sizeof dxvk_cfg,
              "dxvk.tilerMode = True; "
@@ -801,7 +810,7 @@ static PFN_Create9 load_dxvk_d3d9() {
              "dxvk.enableDescriptorBuffer = False; "
              "dxvk.enableDescriptorHeap = False; "
              "dxvk.enableUnifiedImageLayouts = False; "
-             "dxvk.enableDescriptorUpdateTemplates = True; "
+             "dxvk.enableDescriptorUpdateTemplates = %s; "
              "d3d9.cachedWriteOnlyBuffers = True; "
              "d3d9.deviceLocalConstantBuffers = False; "
              "d3d9.floatEmulation = True; "
@@ -811,7 +820,7 @@ static PFN_Create9 load_dxvk_d3d9() {
              "d3d9.deferSurfaceCreation = True; "
              "d3d9.presentInterval = 0; "
              "d3d9.maxFrameLatency = %d",
-             comp_threads, max_latency);
+             comp_threads, upd_tpl, max_latency);
     setenv("DXVK_CONFIG", dxvk_cfg, 1);
     LOGI("DXVK_CONFIG (tmode=%d warm=%d mali=%d hybrid=%d): %s",
          tmode, warm_cache ? 1 : 0, g_gpu_is_mali ? 1 : 0, hybrid_cpu ? 1 : 0, dxvk_cfg);
@@ -1500,8 +1509,16 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
     }
     uint32_t r = reinterpret_cast<Fn12>(vfn(w->host, m->vidx))(
         w->host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-    if (w->cls == 'd' && m->vidx == 16) // Reset
+    if (w->cls == 'd' && m->vidx == 16) { // Reset
+        g_recording_stateblock = false;
         g_scache_gen.fetch_add(1u, std::memory_order_release);
+    }
+    if (w->cls == 'd' && m->vidx == 60 && SUCCEEDED((HRESULT)r)) // BeginStateBlock
+        g_recording_stateblock = true;
+    if (w->cls == 'd' && m->vidx == 61) { // EndStateBlock
+        g_recording_stateblock = false;
+        g_scache_gen.fetch_add(1u, std::memory_order_release);
+    }
     if (w->cls == 'L' && m->vidx == 5)  // IDirect3DStateBlock9::Apply
         g_scache_gen.fetch_add(1u, std::memory_order_release);
     if (w->cls == 'd' && (m->vidx == 83 || m->vidx == 84))
@@ -1673,12 +1690,14 @@ static inline bool is_pso_rs(uint32_t st) {
 uint32_t m_SetRenderState(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t st = M(1), val = M(2);
-    g_scache.sync();
-    if (__builtin_expect(st < 256u, 1)) {
-        if (g_scache.rs_valid[st] && g_scache.rs[st] == val) return D3D_OK;
-        g_scache.rs[st] = val;
-        g_scache.rs_valid[st] = 1;
-        if (is_pso_rs(st)) g_scache.pso_dirty = true;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(st < 256u, 1)) {
+            if (g_scache.rs_valid[st] && g_scache.rs[st] == val) return D3D_OK;
+            g_scache.rs[st] = val;
+            g_scache.rs_valid[st] = 1;
+            if (is_pso_rs(st)) g_scache.pso_dirty = true;
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetRenderState((D3DRENDERSTATETYPE)st, val);
@@ -1692,9 +1711,9 @@ uint32_t m_SetSamplerState(CPU *c, ComObj *self, const ComMethod *m) {
         if (type == D3DSAMP_MAXANISOTROPY) val = (uint32_t)aniso;
         else if (type == D3DSAMP_MINFILTER && aniso > 1 && val == D3DTEXF_LINEAR) val = D3DTEXF_ANISOTROPIC;
     }
-    if (g_gpu_is_mali && !g_hw_bc_support && aniso <= 1) {
-        // On midrange Mali (e.g. Mali-G57 MC2, 2 texture units), clamp AF to 1x and downgrade
-        // trilinear (2 tex cycles) to bilinear (1 tex cycle) for ~2x texture unit throughput.
+    if (g_gpu_is_mali && !g_hw_bc_support && aniso == 1) {
+        // Only apply aggressive bilinear point-mip fast path when user explicitly selects
+        // Aniso = Off (1); Default (0) respects in-game PC Settings (Trilinear/AF/Bilinear).
         if (type == D3DSAMP_MAXANISOTROPY && val > 1u) val = 1u;
         else if (type == D3DSAMP_MINFILTER && val == D3DTEXF_ANISOTROPIC) val = D3DTEXF_LINEAR;
         else if (type == D3DSAMP_MIPFILTER && val == D3DTEXF_LINEAR) val = D3DTEXF_POINT;
@@ -1707,12 +1726,14 @@ uint32_t m_SetSamplerState(CPU *c, ComObj *self, const ComMethod *m) {
             memcpy(&val, &f, 4);
         }
     }
-    g_scache.sync();
-    int si = map_sampler_idx(smp);
-    if (__builtin_expect(si >= 0 && type < 16u, 1)) {
-        if (g_scache.samp_valid[si][type] && g_scache.samp[si][type] == val) return D3D_OK;
-        g_scache.samp[si][type] = val;
-        g_scache.samp_valid[si][type] = 1;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        int si = map_sampler_idx(smp);
+        if (__builtin_expect(si >= 0 && type < 16u, 1)) {
+            if (g_scache.samp_valid[si][type] && g_scache.samp[si][type] == val) return D3D_OK;
+            g_scache.samp[si][type] = val;
+            g_scache.samp_valid[si][type] = 1;
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetSamplerState(smp, (D3DSAMPLERSTATETYPE)type, val);
@@ -1721,11 +1742,13 @@ uint32_t m_SetSamplerState(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetTextureStageState(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t stage = M(1), type = M(2), val = M(3);
-    g_scache.sync();
-    if (__builtin_expect(stage < 8u && type < 33u, 1)) {
-        if (g_scache.tss_valid[stage][type] && g_scache.tss[stage][type] == val) return D3D_OK;
-        g_scache.tss[stage][type] = val;
-        g_scache.tss_valid[stage][type] = 1;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(stage < 8u && type < 33u, 1)) {
+            if (g_scache.tss_valid[stage][type] && g_scache.tss[stage][type] == val) return D3D_OK;
+            g_scache.tss[stage][type] = val;
+            g_scache.tss_valid[stage][type] = 1;
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetTextureStageState(stage, (D3DTEXTURESTAGESTATETYPE)type, val);
@@ -1734,11 +1757,13 @@ uint32_t m_SetTextureStageState(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetTexture(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t stage = M(1), gtex = M(2);
-    g_scache.sync();
-    int si = map_sampler_idx(stage);
-    if (__builtin_expect(si >= 0, 1)) {
-        if (g_scache.tex[si] == gtex) return D3D_OK;
-        g_scache.tex[si] = gtex;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        int si = map_sampler_idx(stage);
+        if (__builtin_expect(si >= 0, 1)) {
+            if (g_scache.tex[si] == gtex) return D3D_OK;
+            g_scache.tex[si] = gtex;
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetTexture(stage, static_cast<IDirect3DBaseTexture9 *>(unwrap(gtex)));
@@ -1747,12 +1772,14 @@ uint32_t m_SetTexture(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetVertexDeclaration(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t g = M(1);
-    g_scache.sync();
-    if (g_scache.decl == g) return D3D_OK;
-    g_scache.decl = g;
-    g_scache.pso_dirty = true;
     Wrap *w = unwrap_w(g);
-    g_scache.decl_hash = w ? w->shader_hash : 0;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.decl == g) return D3D_OK;
+        g_scache.decl = g;
+        g_scache.pso_dirty = true;
+        g_scache.decl_hash = w ? w->shader_hash : 0;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetVertexDeclaration(w ? static_cast<IDirect3DVertexDeclaration9 *>(w->host) : nullptr);
 }
@@ -1760,12 +1787,14 @@ uint32_t m_SetVertexDeclaration(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetFVF(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t fvf = M(1);
-    g_scache.sync();
-    if (g_scache.fvf == fvf && g_scache.decl == 0) return D3D_OK;
-    g_scache.fvf = fvf;
-    g_scache.decl = 0;
-    g_scache.decl_hash = 0;
-    g_scache.pso_dirty = true;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.fvf == fvf && g_scache.decl == 0) return D3D_OK;
+        g_scache.fvf = fvf;
+        g_scache.decl = 0;
+        g_scache.decl_hash = 0;
+        g_scache.pso_dirty = true;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetFVF(fvf);
 }
@@ -1773,12 +1802,14 @@ uint32_t m_SetFVF(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetVertexShader(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t g = M(1);
-    g_scache.sync();
-    if (g_scache.vs == g) return D3D_OK;
-    g_scache.vs = g;
-    g_scache.pso_dirty = true;
     Wrap *w = unwrap_w(g);
-    g_scache.vs_hash = w ? w->shader_hash : 0;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.vs == g) return D3D_OK;
+        g_scache.vs = g;
+        g_scache.pso_dirty = true;
+        g_scache.vs_hash = w ? w->shader_hash : 0;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetVertexShader(w ? static_cast<IDirect3DVertexShader9 *>(w->host) : nullptr);
 }
@@ -1786,12 +1817,14 @@ uint32_t m_SetVertexShader(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetPixelShader(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t g = M(1);
-    g_scache.sync();
-    if (g_scache.ps == g) return D3D_OK;
-    g_scache.ps = g;
-    g_scache.pso_dirty = true;
     Wrap *w = unwrap_w(g);
-    g_scache.ps_hash = w ? w->shader_hash : 0;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.ps == g) return D3D_OK;
+        g_scache.ps = g;
+        g_scache.pso_dirty = true;
+        g_scache.ps_hash = w ? w->shader_hash : 0;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetPixelShader(w ? static_cast<IDirect3DPixelShader9 *>(w->host) : nullptr);
 }
@@ -1799,9 +1832,11 @@ uint32_t m_SetPixelShader(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetIndices(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t g = M(1);
-    g_scache.sync();
-    if (g_scache.ib == g) return D3D_OK;
-    g_scache.ib = g;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.ib == g) return D3D_OK;
+        g_scache.ib = g;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetIndices(static_cast<IDirect3DIndexBuffer9 *>(unwrap(g)));
 }
@@ -1809,13 +1844,15 @@ uint32_t m_SetIndices(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetStreamSource(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t st = M(1), gvb = M(2), off = M(3), stride = M(4);
-    g_scache.sync();
-    if (__builtin_expect(st < 16u, 1)) {
-        if (g_scache.vb[st] == gvb && g_scache.vb_off[st] == off && g_scache.vb_stride[st] == stride)
-            return D3D_OK;
-        g_scache.vb[st] = gvb;
-        g_scache.vb_off[st] = off;
-        g_scache.vb_stride[st] = stride;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(st < 16u, 1)) {
+            if (g_scache.vb[st] == gvb && g_scache.vb_off[st] == off && g_scache.vb_stride[st] == stride)
+                return D3D_OK;
+            g_scache.vb[st] = gvb;
+            g_scache.vb_off[st] = off;
+            g_scache.vb_stride[st] = stride;
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetStreamSource(st, static_cast<IDirect3DVertexBuffer9 *>(unwrap(gvb)), off, stride);
@@ -1824,11 +1861,13 @@ uint32_t m_SetStreamSource(CPU *c, ComObj *self, const ComMethod *m) {
 uint32_t m_SetStreamSourceFreq(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     uint32_t st = M(1), freq = M(2);
-    g_scache.sync();
-    if (__builtin_expect(st < 16u, 1)) {
-        if (g_scache.vb_freq_valid[st] && g_scache.vb_freq[st] == freq) return D3D_OK;
-        g_scache.vb_freq[st] = freq;
-        g_scache.vb_freq_valid[st] = 1;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(st < 16u, 1)) {
+            if (g_scache.vb_freq_valid[st] && g_scache.vb_freq[st] == freq) return D3D_OK;
+            g_scache.vb_freq[st] = freq;
+            g_scache.vb_freq_valid[st] = 1;
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetStreamSourceFreq(st, freq);
@@ -1839,13 +1878,15 @@ uint32_t m_SetVSConstF(CPU *c, ComObj *self, const ComMethod *m) {
     uint32_t start = M(1), gdata = M(2), cnt = M(3);
     const float *src = (const float *)gp(gdata);
     if (!src || !cnt) return D3D_OK;
-    g_scache.sync();
-    if (__builtin_expect(start + cnt <= 256u, 1)) {
-        if (D3D9StateCache::mask_all_set(g_scache.vs_c_mask, start, cnt) &&
-            memcmp(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u) == 0)
-            return D3D_OK;
-        memcpy(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u);
-        D3D9StateCache::mask_set_range(g_scache.vs_c_mask, start, cnt);
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(start + cnt <= 256u, 1)) {
+            if (D3D9StateCache::mask_all_set(g_scache.vs_c_mask, start, cnt) &&
+                memcmp(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u) == 0)
+                return D3D_OK;
+            memcpy(&g_scache.vs_c[start * 4u], src, (size_t)cnt * 16u);
+            D3D9StateCache::mask_set_range(g_scache.vs_c_mask, start, cnt);
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetVertexShaderConstantF(start, src, cnt);
@@ -1856,13 +1897,15 @@ uint32_t m_SetPSConstF(CPU *c, ComObj *self, const ComMethod *m) {
     uint32_t start = M(1), gdata = M(2), cnt = M(3);
     const float *src = (const float *)gp(gdata);
     if (!src || !cnt) return D3D_OK;
-    g_scache.sync();
-    if (__builtin_expect(start + cnt <= 224u, 1)) {
-        if (D3D9StateCache::mask_all_set(g_scache.ps_c_mask, start, cnt) &&
-            memcmp(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u) == 0)
-            return D3D_OK;
-        memcpy(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u);
-        D3D9StateCache::mask_set_range(g_scache.ps_c_mask, start, cnt);
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(start + cnt <= 224u, 1)) {
+            if (D3D9StateCache::mask_all_set(g_scache.ps_c_mask, start, cnt) &&
+                memcmp(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u) == 0)
+                return D3D_OK;
+            memcpy(&g_scache.ps_c[start * 4u], src, (size_t)cnt * 16u);
+            D3D9StateCache::mask_set_range(g_scache.ps_c_mask, start, cnt);
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetPixelShaderConstantF(start, src, cnt);
@@ -1873,15 +1916,17 @@ uint32_t m_SetVSConstB(CPU *c, ComObj *self, const ComMethod *m) {
     uint32_t start = M(1), gdata = M(2), cnt = M(3);
     const BOOL *src = (const BOOL *)gp(gdata);
     if (!src || !cnt) return D3D_OK;
-    g_scache.sync();
-    if (__builtin_expect(start + cnt <= 16u, 1)) {
-        bool match = true;
-        for (uint32_t i = 0; i < cnt; i++) {
-            int32_t v = src[i] ? 1 : 0;
-            if (!g_scache.vs_b_valid[start + i] || g_scache.vs_b[start + i] != v) { match = false; break; }
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(start + cnt <= 16u, 1)) {
+            bool match = true;
+            for (uint32_t i = 0; i < cnt; i++) {
+                int32_t v = src[i] ? 1 : 0;
+                if (!g_scache.vs_b_valid[start + i] || g_scache.vs_b[start + i] != v) { match = false; break; }
+            }
+            if (match) return D3D_OK;
+            for (uint32_t i = 0; i < cnt; i++) { g_scache.vs_b[start + i] = src[i] ? 1 : 0; g_scache.vs_b_valid[start + i] = 1; }
         }
-        if (match) return D3D_OK;
-        for (uint32_t i = 0; i < cnt; i++) { g_scache.vs_b[start + i] = src[i] ? 1 : 0; g_scache.vs_b_valid[start + i] = 1; }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetVertexShaderConstantB(start, src, cnt);
@@ -1892,15 +1937,17 @@ uint32_t m_SetPSConstB(CPU *c, ComObj *self, const ComMethod *m) {
     uint32_t start = M(1), gdata = M(2), cnt = M(3);
     const BOOL *src = (const BOOL *)gp(gdata);
     if (!src || !cnt) return D3D_OK;
-    g_scache.sync();
-    if (__builtin_expect(start + cnt <= 16u, 1)) {
-        bool match = true;
-        for (uint32_t i = 0; i < cnt; i++) {
-            int32_t v = src[i] ? 1 : 0;
-            if (!g_scache.ps_b_valid[start + i] || g_scache.ps_b[start + i] != v) { match = false; break; }
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(start + cnt <= 16u, 1)) {
+            bool match = true;
+            for (uint32_t i = 0; i < cnt; i++) {
+                int32_t v = src[i] ? 1 : 0;
+                if (!g_scache.ps_b_valid[start + i] || g_scache.ps_b[start + i] != v) { match = false; break; }
+            }
+            if (match) return D3D_OK;
+            for (uint32_t i = 0; i < cnt; i++) { g_scache.ps_b[start + i] = src[i] ? 1 : 0; g_scache.ps_b_valid[start + i] = 1; }
         }
-        if (match) return D3D_OK;
-        for (uint32_t i = 0; i < cnt; i++) { g_scache.ps_b[start + i] = src[i] ? 1 : 0; g_scache.ps_b_valid[start + i] = 1; }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetPixelShaderConstantB(start, src, cnt);
@@ -1911,13 +1958,15 @@ uint32_t m_SetVSConstI(CPU *c, ComObj *self, const ComMethod *m) {
     uint32_t start = M(1), gdata = M(2), cnt = M(3);
     const int *src = (const int *)gp(gdata);
     if (!src || !cnt) return D3D_OK;
-    g_scache.sync();
-    if (__builtin_expect(start + cnt <= 16u, 1)) {
-        bool all_valid = true;
-        for (uint32_t i = 0; i < cnt; i++) if (!g_scache.vs_i_valid[start + i]) { all_valid = false; break; }
-        if (all_valid && memcmp(&g_scache.vs_i[start * 4u], src, (size_t)cnt * 16u) == 0) return D3D_OK;
-        memcpy(&g_scache.vs_i[start * 4u], src, (size_t)cnt * 16u);
-        memset(&g_scache.vs_i_valid[start], 1, cnt);
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(start + cnt <= 16u, 1)) {
+            bool all_valid = true;
+            for (uint32_t i = 0; i < cnt; i++) if (!g_scache.vs_i_valid[start + i]) { all_valid = false; break; }
+            if (all_valid && memcmp(&g_scache.vs_i[start * 4u], src, (size_t)cnt * 16u) == 0) return D3D_OK;
+            memcpy(&g_scache.vs_i[start * 4u], src, (size_t)cnt * 16u);
+            memset(&g_scache.vs_i_valid[start], 1, cnt);
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetVertexShaderConstantI(start, src, cnt);
@@ -1928,13 +1977,15 @@ uint32_t m_SetPSConstI(CPU *c, ComObj *self, const ComMethod *m) {
     uint32_t start = M(1), gdata = M(2), cnt = M(3);
     const int *src = (const int *)gp(gdata);
     if (!src || !cnt) return D3D_OK;
-    g_scache.sync();
-    if (__builtin_expect(start + cnt <= 16u, 1)) {
-        bool all_valid = true;
-        for (uint32_t i = 0; i < cnt; i++) if (!g_scache.ps_i_valid[start + i]) { all_valid = false; break; }
-        if (all_valid && memcmp(&g_scache.ps_i[start * 4u], src, (size_t)cnt * 16u) == 0) return D3D_OK;
-        memcpy(&g_scache.ps_i[start * 4u], src, (size_t)cnt * 16u);
-        memset(&g_scache.ps_i_valid[start], 1, cnt);
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (__builtin_expect(start + cnt <= 16u, 1)) {
+            bool all_valid = true;
+            for (uint32_t i = 0; i < cnt; i++) if (!g_scache.ps_i_valid[start + i]) { all_valid = false; break; }
+            if (all_valid && memcmp(&g_scache.ps_i[start * 4u], src, (size_t)cnt * 16u) == 0) return D3D_OK;
+            memcpy(&g_scache.ps_i[start * 4u], src, (size_t)cnt * 16u);
+            memset(&g_scache.ps_i_valid[start], 1, cnt);
+        }
     }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetPixelShaderConstantI(start, src, cnt);
@@ -1944,10 +1995,12 @@ uint32_t m_SetViewport(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     const D3DVIEWPORT9 *vp = (const D3DVIEWPORT9 *)gp(M(1));
     if (!vp) return (uint32_t)D3DERR_INVALIDCALL;
-    g_scache.sync();
-    if (g_scache.vp_valid && memcmp(&g_scache.vp, vp, sizeof *vp) == 0) return D3D_OK;
-    g_scache.vp = *vp;
-    g_scache.vp_valid = true;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.vp_valid && memcmp(&g_scache.vp, vp, sizeof *vp) == 0) return D3D_OK;
+        g_scache.vp = *vp;
+        g_scache.vp_valid = true;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetViewport(vp);
 }
@@ -1956,10 +2009,12 @@ uint32_t m_SetScissorRect(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     const RECT *rc = (const RECT *)gp(M(1));
     if (!rc) return (uint32_t)D3DERR_INVALIDCALL;
-    g_scache.sync();
-    if (g_scache.sc_valid && memcmp(&g_scache.sc, rc, sizeof *rc) == 0) return D3D_OK;
-    g_scache.sc = *rc;
-    g_scache.sc_valid = true;
+    if (__builtin_expect(!g_recording_stateblock, 1)) {
+        g_scache.sync();
+        if (g_scache.sc_valid && memcmp(&g_scache.sc, rc, sizeof *rc) == 0) return D3D_OK;
+        g_scache.sc = *rc;
+        g_scache.sc_valid = true;
+    }
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     return (uint32_t)d->SetScissorRect(rc);
 }

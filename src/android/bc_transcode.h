@@ -375,13 +375,14 @@ static inline void transcode_bc1_block_to_astc(const uint8_t *blk, uint8_t out[1
     }
 
     // Punchthrough alpha present: use dual-plane ASTC 4x4 (plane 0 = RGB, plane 1 = Alpha 0/255)
-    // Note: BC1 index 3 is (0,0,0,0). Using a0=0, a1=255 gives crisp alpha=0 vs alpha=255.
+    // Pick the darker RGB endpoint for transparent pixels (ci==3) to prevent bright halo bleed
+    // under bilinear filtering on alpha-tested/blended foliage.
     uint8_t w_rgb[16], w_a[16];
-    // For c0 <= c1: 0->c0(w=0), 1->c1(w=3), 2->mid(w=1 or 2 -> 1), 3->transparent(a=0)
+    uint8_t dark_w = ((int)r0 + (int)g0 + (int)b0 <= (int)r1 + (int)g1 + (int)b1) ? 0u : 3u;
     for (int i = 0; i < 16; i++) {
         uint32_t ci = (idx >> (2 * i)) & 3u;
         if (ci == 3u) {
-            w_rgb[i] = 0;
+            w_rgb[i] = dark_w;
             w_a[i] = 0;
         } else {
             w_rgb[i] = (ci == 0u) ? 0u : (ci == 1u ? 3u : 1u);
