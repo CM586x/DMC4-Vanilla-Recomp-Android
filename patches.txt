@@ -1,1 +1,41 @@
-# DevilMayCry4_DX9.exe patches (none needed initially)
+# DevilMayCry4_DX9.exe patches (DMC4Hook built-in Payline + Tracking Payline + LMT Slot Fix)
+# All hooks gate on runtime atomics in src/android/dmc4_hook.c so stock Vanilla behavior is preserved when OFF.
+
+# 1. Nero move dispatch switch (moveID 28 = Streak 1 -> Payline via Dante Full House F_7d3300 when airborne)
+0x7f9d82 { extern int dmc4_payline_should_run(uint32_t); if (dmc4_payline_should_run(C.eax)) { PUSH(c, C.eax); PUSH(c, 0x7f9d87u); F_7d3300(c); C.esp += 4; return; } } goto L_7fda80;
+
+# 2. MoveTable skill-purchased check: allow Nero airborne Payline (0x1C) even on fresh saves before buying Streak
+0x803c67 { extern int dmc4_payline_allow_move(uint32_t, uint32_t); uint32_t r = dmc4_payline_allow_move(C.esi, C.edi) ? 1u : (uint32_t)(rd32((uint32_t)(C.ecx + C.eax*4u + 0x18u)) & C.edx); cf = 0; of = 0; zf = (r == 0); sf = (r >> 31) & 1; pr = (uint8_t)r; }
+
+# 3. Full House start animation (0x30C for Dante; 0x32C Vanilla or 0x352 custom LMT + upward hop bounce for Nero)
+0x7d3341 { extern uint32_t dmc4_payline_start_anim(uint32_t); PUSH(c, dmc4_payline_start_anim(C.ebx)); }
+
+# 4. Full House dive loop VFX (Nero blue streak 0x12 or fiery EX 0x4D on bank 1)
+0x7d3369 { extern int dmc4_payline_dive_vfx(uint32_t, uint32_t *); uint32_t fx = 0; if (dmc4_payline_dive_vfx(C.ebx, &fx)) { C.eax = 1u; C.edx = fx; } else { C.eax = (uint32_t)(C.esi + 0xfffffffeu); } }
+
+# 5. Full House velY zeroing on startup: preserve Nero's Payline upward hop bounce
+0x7d33d9 { extern int dmc4_payline_is_nero(uint32_t); if (!dmc4_payline_is_nero(C.ebx)) wrf((uint32_t)(C.ebx + 0xec4u), C.xmm[0].f[0]); }
+
+# 6. Full House dive launch frame threshold (20.0f for Dante / Vanilla 0x32C, 12.0f for custom 0x352 LMT)
+0x7d3404 { extern float dmc4_payline_launch_frame(uint32_t); double a = C.xmm[0].f[0], b = (double)dmc4_payline_launch_frame(C.ebx); if (a != a || b != b) { zf = cf = 1; pr = 0; } else { zf = (a == b); cf = (a < b); pr = 1; } of = 0; sf = 0; }
+
+# 7. Tracking Payline: allow steep vertical tracking (>65 deg) toward lock-on target below Nero
+0x7d3471 { extern int dmc4_payline_should_track(uint32_t); if (dmc4_payline_should_track(C.ebx)) { zf = 1; cf = 1; pr = 1; of = 0; sf = 0; } else { double a = C.xmm[0].f[0], b = rdcf(0xc0f9f4u); if (a != a || b != b) { zf = cf = 1; pr = 0; } else { zf = (a == b); cf = (a < b); pr = 1; } of = 0; sf = 0; } }
+
+# 8. Full House landing animation (0x30D for Dante; 0x351 cut Payline landing + Exceed enable for Nero)
+0x7d358b { extern uint32_t dmc4_payline_land_anim(uint32_t); PUSH(c, dmc4_payline_land_anim(C.ebx)); }
+
+# 9. Full House landing impact VFX (Nero slash shockwave 0x25 or fiery EX 0x31 on bank 1)
+0x7d35c9 { extern int dmc4_payline_land_vfx(uint32_t, uint32_t *); uint32_t fx = 0; if (dmc4_payline_land_vfx(C.ebx, &fx)) { C.eax = 1u; C.edx = fx; } else { C.eax = (uint32_t)(C.esi + 0xfffffffeu); } }
+
+# 10. Full House landing recovery: Exceed EX-Act/MAX-Act window + input buffer & cancel windows
+0x7d3665 { extern void dmc4_payline_landing_tick(uint32_t); dmc4_payline_landing_tick(C.ebx); uint8_t a = rd8((uint32_t)(C.ebx + 0x2a54u)), b = 1u, r = (uint8_t)(a - b); cf = a < b; of = (((a ^ b) & (a ^ r)) >> 7) & 1; zf = (r == 0); sf = (r >> 7) & 1; pr = r; }
+
+# 11. Animation frame loop (loop airborne dive frame & skip landing startup frames for Nero Payline)
+0x9fcf43 { extern float dmc4_payline_anim_frame(uint32_t, float); C.xmm[0].f[0] = dmc4_payline_anim_frame(C.ecx, C.xmm[0].f[0]); wrf((uint32_t)(C.esi + 0x18u), C.xmm[0].f[0]); }
+
+# 12. Cancellable Payline landing: skip missing cancel-table lookup for Nero anim 0x351
+0x42ba57 { extern int dmc4_payline_skip_cancel_tbl(uint32_t, uint32_t); if (dmc4_payline_skip_cancel_tbl(C.eax, C.ecx)) { C.esp += 4; return; } uint32_t a = C.ecx, b = 0xffffu, r = (uint32_t)(a - b); cf = a < b; of = (((a ^ b) & (a ^ r)) >> 31) & 1; zf = (r == 0); sf = (r >> 31) & 1; pr = (uint8_t)r; }
+
+# 13. LMT slot fix: prevent infinite loop in cCharTblMgr if custom pl000_04.lmt uses zeroed LMT slots
+0x42b902 { extern int dmc4_payline_lmt_slot_fix(void); if ((!cf&&!zf)) { if (dmc4_payline_lmt_slot_fix()) { C.ebx = POP(c); C.esp += 4; return; } goto L_42b932; } }

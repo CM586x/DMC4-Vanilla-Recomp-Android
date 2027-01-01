@@ -68,6 +68,7 @@ public class MainActivity extends NativeActivity {
     public static native void nativeSetHookOptions(int sprintMode, int gameSpeedPct,
         boolean godMode, boolean infDt, boolean superChar,
         boolean maxExceed, boolean maxRgPandora, boolean infAirHike, boolean enemyNoDeath);
+    public static native void nativeSetNeroAbilities(boolean payline, boolean trackingPayline, boolean remapHelmSplitter);
     public static native void nativeHookAction(int action);
     public static native String nativeGetHookStatus();
     public static native String nativeGetModsList();
@@ -122,6 +123,9 @@ public class MainActivity extends NativeActivity {
     private static final String KEY_HOOK_RGPAND = "hook_max_rg_pandora";
     private static final String KEY_HOOK_AIRHIKE = "hook_inf_air_hike";
     private static final String KEY_HOOK_DUMMY = "hook_enemy_no_death";
+    private static final String KEY_HOOK_PAYLINE = "hook_nero_payline";
+    private static final String KEY_HOOK_PAYLINE_TRACK = "hook_nero_payline_track";
+    private static final String KEY_HOOK_REMAP_HS = "hook_nero_remap_hs";
 
     private static final String[] SPRINT_LABELS = new String[] { "Vanilla", "Fast (SE)", "Ultra Fast", "Instant" };
     private static final int[] SPEED_VALUES = new int[] { 100, 120, 135, 150, 175, 200 };
@@ -232,6 +236,8 @@ public class MainActivity extends NativeActivity {
     private Button[] hookSpeedBtns = new Button[SPEED_VALUES.length];
     private TextView hookSpeedNoteText;
     private CheckBox hookGodCb, hookInfDtCb, hookSuperCb, hookExceedCb, hookRgPandCb, hookAirHikeCb, hookDummyCb;
+    private CheckBox hookPaylineCb, hookPaylineTrackCb, hookRemapHsCb;
+    private TextView hookPaylineNoteText;
     private TextView modsPathText;
     private LinearLayout modsListContainer;
 
@@ -278,6 +284,9 @@ public class MainActivity extends NativeActivity {
     private boolean hookMaxRgPand = false;
     private boolean hookInfAirHike = false;
     private boolean hookEnemyNoDeath = false;
+    private boolean hookNeroPayline = false;
+    private boolean hookNeroPaylineTrack = true;
+    private boolean hookNeroRemapHs = false;
 
     private float lastBattTempC = 0f;
     private long lastTempPollMs = 0L;
@@ -507,6 +516,9 @@ public class MainActivity extends NativeActivity {
         hookMaxRgPand = sp.getBoolean(KEY_HOOK_RGPAND, false);
         hookInfAirHike = sp.getBoolean(KEY_HOOK_AIRHIKE, false);
         hookEnemyNoDeath = sp.getBoolean(KEY_HOOK_DUMMY, false);
+        hookNeroPayline = sp.getBoolean(KEY_HOOK_PAYLINE, false);
+        hookNeroPaylineTrack = sp.getBoolean(KEY_HOOK_PAYLINE_TRACK, true);
+        hookNeroRemapHs = sp.getBoolean(KEY_HOOK_REMAP_HS, hookNeroPayline);
 
         applyWindowFlags();
         pushAllNativeOptions();
@@ -596,6 +608,7 @@ public class MainActivity extends NativeActivity {
             nativeSetHookOptions(hookSprintMode, hookSpeedPct,
                 hookGodMode, hookInfDt, hookSuperChar,
                 hookMaxExceed, hookMaxRgPand, hookInfAirHike, hookEnemyNoDeath);
+            nativeSetNeroAbilities(hookNeroPayline, hookNeroPaylineTrack, hookNeroRemapHs);
         } catch (Throwable ignored) {}
     }
 
@@ -1605,6 +1618,38 @@ public class MainActivity extends NativeActivity {
         hookSpeedNoteText = makeSubNote("");
         page.addView(hookSpeedNoteText);
 
+        // ---- Nero Abilities (DMC4Hook) ----
+        page.addView(makeSectionLabel("Nero Abilities (DMC4Hook) — Live"));
+
+        hookPaylineCb = makeCheckBox("Payline (Air Lock-On + Forward + Melee)", hookNeroPayline);
+        hookPaylineCb.setOnCheckedChangeListener((btn, checked) -> {
+            hookNeroPayline = checked;
+            hookNeroRemapHs = checked;
+            if (hookRemapHsCb != null && hookRemapHsCb.isChecked() != checked) {
+                hookRemapHsCb.setChecked(checked);
+            }
+            saveAndPushHookOptions();
+            refreshAllMenuUi();
+        });
+        page.addView(hookPaylineCb);
+
+        hookPaylineTrackCb = makeCheckBox("Tracking Payline (Steep Lock-On Dive >65°)", hookNeroPaylineTrack);
+        hookPaylineTrackCb.setOnCheckedChangeListener((btn, checked) -> {
+            hookNeroPaylineTrack = checked;
+            saveAndPushHookOptions();
+        });
+        page.addView(hookPaylineTrackCb);
+
+        hookRemapHsCb = makeCheckBox("Remap Split / Double Down (Lock-On + Back + Melee)", hookNeroRemapHs);
+        hookRemapHsCb.setOnCheckedChangeListener((btn, checked) -> {
+            hookNeroRemapHs = checked;
+            saveAndPushHookOptions();
+        });
+        page.addView(hookRemapHsCb);
+
+        hookPaylineNoteText = makeSubNote("");
+        page.addView(hookPaylineNoteText);
+
         // ---- DMC4Hook Combat / Trainer Toggles ----
         page.addView(makeSectionLabel("DMC4Hook Trainer Toggles — Live"));
 
@@ -1749,11 +1794,15 @@ public class MainActivity extends NativeActivity {
             .putBoolean(KEY_HOOK_RGPAND, hookMaxRgPand)
             .putBoolean(KEY_HOOK_AIRHIKE, hookInfAirHike)
             .putBoolean(KEY_HOOK_DUMMY, hookEnemyNoDeath)
+            .putBoolean(KEY_HOOK_PAYLINE, hookNeroPayline)
+            .putBoolean(KEY_HOOK_PAYLINE_TRACK, hookNeroPaylineTrack)
+            .putBoolean(KEY_HOOK_REMAP_HS, hookNeroRemapHs)
             .apply();
         try {
             nativeSetHookOptions(hookSprintMode, hookSpeedPct,
                 hookGodMode, hookInfDt, hookSuperChar,
                 hookMaxExceed, hookMaxRgPand, hookInfAirHike, hookEnemyNoDeath);
+            nativeSetNeroAbilities(hookNeroPayline, hookNeroPaylineTrack, hookNeroRemapHs);
         } catch (Throwable ignored) {}
     }
 
@@ -2055,6 +2104,17 @@ public class MainActivity extends NativeActivity {
         if (hookSpeedNoteText != null) {
             if (hookSpeedPct == 100) hookSpeedNoteText.setText("1.0x: Default game speed (respects in-game Turbo Mode setting).");
             else hookSpeedNoteText.setText(String.format(Locale.US, "%.2fx Custom Turbo: Faster combat via native sWorkRate (cutscenes & menus stay normal speed).", hookSpeedPct / 100f));
+        }
+        if (hookPaylineTrackCb != null) {
+            hookPaylineTrackCb.setEnabled(hookNeroPayline);
+            hookPaylineTrackCb.setAlpha(hookNeroPayline ? 1.0f : 0.48f);
+        }
+        if (hookPaylineNoteText != null) {
+            if (hookNeroPayline) {
+                hookPaylineNoteText.setText("Payline ON: In mid-air press Lock-On + Forward + Melee for DMC5-style diving slash (with EX-Act & cancels). Split/Double Down moved to Lock-On + Back + Melee; Ground Streak still works!");
+            } else {
+                hookPaylineNoteText.setText("Gives Nero his DMC5 diving slash out-of-the-box (zero extra files needed; also auto-uses pl000_04.lmt if installed in mods/).");
+            }
         }
     }
 

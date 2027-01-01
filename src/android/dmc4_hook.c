@@ -6,8 +6,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <sys/stat.h>
 #include <android/log.h>
 #include "rt32.h"
+
+extern int (*rt_mod_resolve_hook)(const char *host_path, char *out, size_t n);
 
 #define HLOGI(...) __android_log_print(ANDROID_LOG_INFO, "DMC4Hook", __VA_ARGS__)
 
@@ -63,6 +66,31 @@
 #define NERO_EXCEED_STOCK   0xcce8u  // int32 (0..3)
 #define NERO_EXCEED_MAX     0xcd34u  // int32 (1..3)
 
+// uPlayer movement / animation / Payline offsets (verified against gen/ & ReClass_Internal.hpp)
+#define PL_ANIM_FRAME       0x0348u  // float (current motion frame)
+#define PL_VEL_Y            0x0ec4u  // float (vertical velocity)
+#define PL_CONTROLLER_ID    0x1494u  // uint32 (0=Dante, 1=Nero)
+#define PL_MOVE_PART        0x1504u  // uint32 (move state machine phase)
+#define PL_MOVE_FLAGS       0x1554u  // uint32 (bit 0=grounded, bit 1=airborne)
+#define PL_MOVE_ID2         0x1564u  // uint32 (current active move ID; 28=0x1C=Streak 1 / Payline)
+#define PL_LOCKON_ACTIVE    0x16d0u  // uint8  (1=locked on)
+#define PL_CAN_EXCEED       0x1d7fu  // uint8  (1=EX/MAX-Act window, 2=post window)
+#define PL_GROUNDED2        0x2008u  // uint8  (1=grounded)
+#define PL_ANIM_ID_CUR      0x2998u  // uint32 (active animation ID)
+#define PL_CANCEL_MELEE     0x30c4u  // uint8  (1=buffer, 2=cancel)
+#define PL_CANCEL_MELEE2    0x30f0u  // uint8
+#define PL_CANCEL_DIR_MELEE 0x3148u  // uint8
+#define PL_CANCEL_MOVE      0x3174u  // uint8  (jump / roll / snatch)
+#define PL_CANCEL_GUN       0x31ccu  // uint8
+#define PL_CANCEL_WALK      0x31f8u  // uint8
+
+// NativeNeroKADTbl (.data @ 0x00C3EE40, entry size = 56 bytes)
+#define ADDR_NERO_STREAK1_ATCKAS   0x00c3efb0u // Entry 6  (moveId 0x1C): 1=ground, 2=air, 3=both
+#define ADDR_NERO_DD_CMD           0x00c3f2e8u // Entry 21 (moveId 0x28 Double Down): 9=Fwd2, 4=Back
+#define ADDR_NERO_HS_CMD           0x00c3f320u // Entry 22 (moveId 0x1B Helm Splitter): 9=Fwd2, 4=Back
+#define CMD_LOCKON_BACK_MELEE      4u
+#define CMD_LOCKON_FWD_MELEE2      9u
+
 // uPlayerDante offsets
 #define DANTE_RG_GAUGE      0x14dacu // float (max 30000.0f)
 #define DANTE_PANDORA_GAUGE 0x151f4u // float (max from dparam + 0x340..0x34c)
@@ -84,6 +112,17 @@ static int g_opt_max_exceed   = 0;
 static int g_opt_max_rg_pand  = 0;
 static int g_opt_inf_air_hike = 0;
 static int g_opt_enemy_nodie  = 0;
+
+// Nero Abilities (DMC4Hook Payline)
+static int g_opt_payline       = 0;
+static int g_opt_payline_track = 1;
+static int g_opt_remap_hs      = 0;
+
+// Payline runtime state (game thread)
+static uint32_t g_payline_active_player = 0;
+static int      g_payline_custom_lmt    = -1; // -1=unchecked, 0=built-in Vanilla (0x32C+0x351), 1=custom pl000_04.lmt (0x352+0x351)
+static int      g_payline_tbl_applied   = 0;
+static int      g_remap_hs_applied      = 0;
 
 static int g_pend_add_orbs    = 0;
 static int g_pend_add_souls   = 0;
@@ -163,6 +202,168 @@ void dmc4_hook_set_options(int sprint_mode, int speed_pct,
     __atomic_store_n(&g_opt_enemy_nodie,  enemy_no_death ? 1 : 0,  __ATOMIC_RELAXED);
 }
 
+void dmc4_hook_set_nero_abilities(int payline, int tracking_payline, int remap_hs) {
+    __atomic_store_n(&g_opt_payline,       payline ? 1 : 0,          __ATOMIC_RELAXED);
+    __atomic_store_n(&g_opt_payline_track, tracking_payline ? 1 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_opt_remap_hs,      remap_hs ? 1 : 0,         __ATOMIC_RELAXED);
+}
+
+static void payline_detect_custom_lmt(void) {
+    if (g_payline_custom_lmt >= 0) return;
+    int found = 0;
+    struct stat st;
+    const char *rel = "nativePC/motion/pl000/pl000_04.lmt";
+    if (stat(rel, &st) == 0 && S_ISREG(st.st_mode)) {
+        found = 1;
+    } else if (rt_mod_resolve_hook) {
+        char resolved[1280];
+        if (rt_mod_resolve_hook(rel, resolved, sizeof resolved) &&
+            stat(resolved, &st) == 0 && S_ISREG(st.st_mode)) {
+            found = 1;
+        }
+    }
+    g_payline_custom_lmt = found;
+    HLOGI("Payline animation mode: %s",
+          found ? "Custom pl000_04.lmt (0x352/0x351)" : "Built-in Vanilla (0x32C/0x351, asset-free)");
+    fprintf(stderr, "[hook] Payline mode: %s\n",
+            found ? "custom pl000_04.lmt (0x352/0x351)" : "built-in Vanilla (0x32C/0x351)");
+}
+
+// ---- Payline lifted-code hook callbacks (called directly from patches.txt in gen/) ----
+
+int dmc4_payline_is_nero(uint32_t player) {
+    if (!__atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED) || !player) return 0;
+    return rd32(player + PL_CONTROLLER_ID) == 1u;
+}
+
+int dmc4_payline_should_run(uint32_t player) {
+    if (!__atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED) || !player) {
+        g_payline_active_player = 0;
+        return 0;
+    }
+    if (rd32(player + PL_CONTROLLER_ID) != 1u) return 0;
+    uint32_t part = rd32(player + PL_MOVE_PART);
+    if (part == 0u) {
+        uint32_t flags = rd32(player + PL_MOVE_FLAGS);
+        uint8_t  gnd   = rd8(player + PL_GROUNDED2);
+        if ((flags & 2u) != 0u || gnd == 0u) {
+            g_payline_active_player = player;
+            return 1;
+        }
+        // Initiated on the ground -> keep normal Ground Streak 1!
+        g_payline_active_player = 0;
+        return 0;
+    }
+    return (g_payline_active_player == player) ? 1 : 0;
+}
+
+int dmc4_payline_allow_move(uint32_t player, uint32_t entry) {
+    if (!__atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED) || !player || !entry) return 0;
+    if (rd32(player + PL_CONTROLLER_ID) != 1u) return 0;
+    if (rd32(entry + 4u) != 0x1cu) return 0;
+    return (rd32(player + PL_MOVE_FLAGS) & 2u) != 0u;
+}
+
+uint32_t dmc4_payline_start_anim(uint32_t player) {
+    if (!dmc4_payline_is_nero(player)) return 0x30cu; // Dante Full House
+    int custom = (g_payline_custom_lmt == 1);
+    wrf(player + PL_VEL_Y, custom ? 12.0f : 10.0f);   // DMC5-style upward Payline hop before dive
+    return custom ? 0x352u : 0x32cu;                  // Custom Payline dive or built-in Vanilla 0x32C
+}
+
+int dmc4_payline_dive_vfx(uint32_t player, uint32_t *out_fx) {
+    if (!dmc4_payline_is_nero(player)) return 0;
+    uint32_t exceed = rd32(player + NERO_EXCEED_STOCK);
+    *out_fx = (exceed >= 1u) ? 0x4du : 0x12u; // Fiery EX trail vs normal blue streak trail
+    return 1;
+}
+
+float dmc4_payline_launch_frame(uint32_t player) {
+    if (!dmc4_payline_is_nero(player)) return 20.0f;  // Dante Full House stock wait
+    return (g_payline_custom_lmt == 1) ? 12.0f : 20.0f;
+}
+
+int dmc4_payline_should_track(uint32_t player) {
+    if (!dmc4_payline_is_nero(player)) return 0;
+    if (!__atomic_load_n(&g_opt_payline_track, __ATOMIC_RELAXED)) return 0;
+    return rd8(player + PL_LOCKON_ACTIVE) == 1u;
+}
+
+uint32_t dmc4_payline_land_anim(uint32_t player) {
+    if (!dmc4_payline_is_nero(player)) return 0x30du; // Dante Full House landing
+    wr8(player + PL_CAN_EXCEED, 1u);                  // Enable EX-Act / MAX-Act on landing
+    return 0x351u;                                    // Built-in cut Payline landing animation
+}
+
+int dmc4_payline_land_vfx(uint32_t player, uint32_t *out_fx) {
+    if (!dmc4_payline_is_nero(player)) return 0;
+    uint32_t exceed = rd32(player + NERO_EXCEED_STOCK);
+    *out_fx = (exceed >= 1u) ? 0x31u : 0x25u; // Fiery EX landing burst vs normal shockwave
+    return 1;
+}
+
+void dmc4_payline_landing_tick(uint32_t player) {
+    if (!dmc4_payline_is_nero(player)) return;
+    float frame = rdf(player + PL_ANIM_FRAME);
+    float loop_f = (g_payline_custom_lmt == 1) ? 12.0f : 10.0f;
+    // EX-Act / MAX-Act window on landing slash (anim 0x351)
+    if (rd32(player + PL_ANIM_ID_CUR) == 0x351u) {
+        if (frame > loop_f + 1.0f && frame < loop_f + 4.0f) {
+            wr8(player + PL_CAN_EXCEED, 1u);
+        } else if (frame > 24.0f) {
+            wr8(player + PL_CAN_EXCEED, 2u);
+        }
+    }
+    // Input buffer window (frame >= 25), action cancel window (frame >= 35), walk cancel (frame >= 55)
+    if (frame >= 25.0f) {
+        uint8_t lvl = (frame >= 35.0f) ? 2u : 1u;
+        wr8(player + PL_CANCEL_MOVE,      lvl);
+        wr8(player + PL_CANCEL_MELEE,     lvl);
+        wr8(player + PL_CANCEL_GUN,       lvl);
+        wr8(player + PL_CANCEL_DIR_MELEE, lvl);
+        wr8(player + PL_CANCEL_MELEE2,    lvl);
+        if (frame >= 55.0f) {
+            wr8(player + PL_CANCEL_WALK, 2u);
+        }
+    }
+}
+
+float dmc4_payline_anim_frame(uint32_t actor, float frame) {
+    if (!__atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED)) return frame;
+    if (!actor || actor != g_payline_active_player) return frame;
+    if (rd32(actor + PL_MOVE_ID2) != 28u) return frame;
+
+    uint32_t anim = rd32(actor + PL_ANIM_ID_CUR);
+    int custom = (g_payline_custom_lmt == 1);
+    if (!custom) {
+        // Built-in Vanilla mode: loop 0x32C frames 24..25 while airborne; start 0x351 landing at frame 10
+        if (anim == 0x32cu && rd8(actor + PL_GROUNDED2) == 0u) {
+            if (frame >= 25.0f) return 24.0f;
+        } else if (anim == 0x351u) {
+            if (frame < 10.0f) return 10.0f;
+        }
+    } else {
+        // Custom pl000_04.lmt mode: hold 0x352 at frame 12 while airborne; start 0x351 landing at frame 12
+        if (anim == 0x352u && rd8(actor + PL_GROUNDED2) == 0u) {
+            if (frame >= 12.0f) return 12.0f;
+        } else if (anim == 0x351u) {
+            if (frame < 12.0f) return 12.0f;
+        }
+    }
+    return frame;
+}
+
+int dmc4_payline_skip_cancel_tbl(uint32_t tbl_ptr, uint32_t anim_id) {
+    if (anim_id != 0x351u || !__atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED)) return 0;
+    uint32_t pl = g_payline_active_player;
+    if (!pl) return 0;
+    return (tbl_ptr == pl + 0x1df8u || tbl_ptr == pl + 0x1dd4u);
+}
+
+int dmc4_payline_lmt_slot_fix(void) {
+    return (__atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED) != 0 && g_payline_custom_lmt == 1);
+}
+
 void dmc4_hook_trigger_action(int action) {
     if (action == HOOK_ACT_ADD_ORBS)  __atomic_store_n(&g_pend_add_orbs,  1, __ATOMIC_RELEASE);
     if (action == HOOK_ACT_ADD_SOULS) __atomic_store_n(&g_pend_add_souls, 1, __ATOMIC_RELEASE);
@@ -185,13 +386,42 @@ void dmc4_hook_get_status(char *out, size_t cap) {
         return;
     }
     const char *who = (ct == 1) ? "Nero" : (ct == 2 ? "Dante" : "Player");
-    snprintf(out, cap, "DMC4Hook Live · %s · M%d R%d%s",
-             who, mi, rm, sp ? " · SPRINTING" : "");
+    int pl_on = __atomic_load_n(&g_opt_payline, __ATOMIC_RELAXED);
+    const char *pl_tag = (ct == 1 && pl_on)
+        ? (g_payline_custom_lmt == 1 ? " · PAYLINE(LMT)" : " · PAYLINE")
+        : "";
+    snprintf(out, cap, "DMC4Hook Live · %s · M%d R%d%s%s",
+             who, mi, rm, pl_tag, sp ? " · SPRINTING" : "");
 }
 
 // Called once per frame on the game main thread inside on_frame_presented().
 void dmc4_hook_tick(void) {
     if (!__atomic_load_n(&g_hook_ready, __ATOMIC_ACQUIRE)) return;
+
+    // ---- Payline & Helm Splitter Remap (live NativeNeroKADTbl patches in .data) ----
+    payline_detect_custom_lmt();
+    int want_payline  = __atomic_load_n(&g_opt_payline,  __ATOMIC_RELAXED);
+    int want_remap_hs = want_payline || __atomic_load_n(&g_opt_remap_hs, __ATOMIC_RELAXED);
+    if (want_payline) {
+        if (rd32(ADDR_NERO_STREAK1_ATCKAS) != 3u)
+            wr32(ADDR_NERO_STREAK1_ATCKAS, 3u); // Ground + Air (preserves Ground Streak 1!)
+        g_payline_tbl_applied = 1;
+    } else if (g_payline_tbl_applied) {
+        wr32(ADDR_NERO_STREAK1_ATCKAS, 1u);     // Restore stock Ground-only
+        g_payline_active_player = 0;
+        g_payline_tbl_applied = 0;
+    }
+    if (want_remap_hs) {
+        if (rd32(ADDR_NERO_DD_CMD) != CMD_LOCKON_BACK_MELEE)
+            wr32(ADDR_NERO_DD_CMD, CMD_LOCKON_BACK_MELEE);
+        if (rd32(ADDR_NERO_HS_CMD) != CMD_LOCKON_BACK_MELEE)
+            wr32(ADDR_NERO_HS_CMD, CMD_LOCKON_BACK_MELEE);
+        g_remap_hs_applied = 1;
+    } else if (g_remap_hs_applied) {
+        wr32(ADDR_NERO_DD_CMD, CMD_LOCKON_FWD_MELEE2);
+        wr32(ADDR_NERO_HS_CMD, CMD_LOCKON_FWD_MELEE2);
+        g_remap_hs_applied = 0;
+    }
 
     uint32_t med = rd32(ADDR_SMEDIATOR);
     if (!is_valid_guest_ptr(med, 0x500u)) {
@@ -402,8 +632,11 @@ void dmc4_hook_tick(void) {
         if (rd8(pl + PL_AIR_ACT_REM)  == 0u) wr8(pl + PL_AIR_ACT_REM,  1u);
     }
 
-    // ---- Nero-specific: Max Exceed (Lv.3 MAX-Act) ----
+    // ---- Nero-specific: Max Exceed (Lv.3 MAX-Act) + Payline state cleanup ----
     if (is_nero && is_valid_guest_ptr(pl, 0xce00u)) {
+        if (g_payline_active_player && (g_payline_active_player != pl || rd32(pl + PL_MOVE_ID2) != 28u)) {
+            g_payline_active_player = 0;
+        }
         if (pl != g_last_nero_ptr) {
             g_last_nero_ptr = pl;
             g_exceed_max_forced = 0;

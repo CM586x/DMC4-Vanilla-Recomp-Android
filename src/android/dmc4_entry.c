@@ -50,6 +50,7 @@ void dmc4_hook_set_options(int sprint_mode, int speed_pct,
                            int god_mode, int inf_dt, int super_char,
                            int max_exceed, int max_rg_pandora,
                            int inf_air_hike, int enemy_no_death);
+void dmc4_hook_set_nero_abilities(int payline, int tracking_payline, int remap_hs);
 void dmc4_hook_trigger_action(int action);
 void dmc4_hook_get_status(char *out, size_t cap);
 extern int (*rt_segv_hook)(void *addr);
@@ -224,6 +225,12 @@ JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetHookOp
                           godMode ? 1 : 0, infDt ? 1 : 0, superChar ? 1 : 0,
                           maxExceed ? 1 : 0, maxRgPandora ? 1 : 0,
                           infAirHike ? 1 : 0, enemyNoDeath ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetNeroAbilities(
+    JNIEnv *env, jclass cls, jboolean payline, jboolean trackingPayline, jboolean remapHelmSplitter) {
+    (void)env; (void)cls;
+    dmc4_hook_set_nero_abilities(payline ? 1 : 0, trackingPayline ? 1 : 0, remapHelmSplitter ? 1 : 0);
 }
 
 JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeHookAction(
