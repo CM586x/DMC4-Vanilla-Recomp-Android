@@ -57,11 +57,14 @@ extern "C" {
 // ---- Android ANativeWindow, FPS & Telemetry state ----
 static std::mutex g_win_mu;
 static ANativeWindow *g_android_window = nullptr;
-static uint32_t g_win_w = 1280, g_win_h = 720;
-static uint32_t g_native_win_w = 0, g_native_win_h = 0;
+static uint32_t g_panel_w = 1920, g_panel_h = 1080;    // Physical landscape panel size
+static uint32_t g_surf_geom_w = 0, g_surf_geom_h = 0;  // Active ANativeWindow_setBuffersGeometry size (panel-aspect-matched)
+static std::atomic<uint32_t> g_surf_w_atom { 0 };
+static std::atomic<uint32_t> g_surf_h_atom { 0 };
 static volatile float g_live_fps = 0.0f;
 static volatile int64_t g_present_count = 0;
 static uint32_t g_bb_w = 1280, g_bb_h = 720;
+static bool g_bb_ready = false;
 static uint32_t g_perf_draws = 0;
 static uint64_t g_tk_d3d = 0, g_tk_pres = 0;
 
@@ -72,6 +75,7 @@ static std::atomic<int> g_opt_mip_bias_tenths { 0 };
 static std::atomic<int> g_opt_thermal_mode    { 1 };
 static std::atomic<int> g_opt_res_w           { 0 };
 static std::atomic<int> g_opt_res_h           { 0 };
+static std::atomic<int> g_opt_aspect_mode     { 0 };   // 0=Fit (Original Aspect), 1=Stretch (Full Screen)
 
 static bool g_hw_bc_support   = true;
 static bool g_hw_astc_support = false;
@@ -430,27 +434,54 @@ static void apply_android_window_frame_rate(ANativeWindow *win, int cap) {
     else if (fn_basic) fn_basic(win, hz, 1);
 }
 
-// Match Android ANativeWindow buffer geometry to the D3D9 backbuffer resolution so
-// DXVK blits 1:1 at render resolution (e.g. 960x540 instead of 2400x1080 = 5x less GPU blit
-// & SurfaceFlinger bandwidth on Mali-G57 MC2!) and Android's hardware DPU scales for free.
-static void sync_swapchain_surface_size(uint32_t bb_w, uint32_t bb_h) {
-    if (bb_w < 320 || bb_h < 240) return;
-    std::lock_guard<std::mutex> l(g_win_mu);
-    if (!g_android_window) return;
-    uint32_t nw = g_native_win_w ? g_native_win_w : (uint32_t)ANativeWindow_getWidth(g_android_window);
-    uint32_t nh = g_native_win_h ? g_native_win_h : (uint32_t)ANativeWindow_getHeight(g_android_window);
-    if (!nw || !nh) return;
-    uint32_t sw = std::min(bb_w, nw);
-    uint32_t sh = std::min(bb_h, nh);
-    if (sw != g_win_w || sh != g_win_h) {
-        if (ANativeWindow_setBuffersGeometry(g_android_window, (int32_t)sw, (int32_t)sh, 0) == 0) {
-            g_win_w = sw;
-            g_win_h = sh;
-            LOGI("ANativeWindow buffer geometry -> %ux%u (HW DPU scaled to %ux%u)", sw, sh, nw, nh);
-            fprintf(stderr, "[vk-surf] setBuffersGeometry %ux%u (panel %ux%u)\n", sw, sh, nw, nh);
+// Aspect-preserving swapchain geometry scaling: shrinks oversized high-DPI surfaces
+// (e.g. 2400x1080 20:9 phone or 3000x2120 tablet) to the EXACT panel aspect ratio that
+// fits bb_w x bb_h 1:1 pixel-sharp (e.g. 1200x540 on 2400x1080 at 540p -> 4x less GPU
+// blit bandwidth while Android's HW DPU upscales uniformly with ZERO aspect distortion!).
+static void sync_swapchain_surface_size_locked(uint32_t bb_w, uint32_t bb_h) {
+    if (!g_android_window || bb_w < 320 || bb_h < 240 || !g_panel_w || !g_panel_h) return;
+    if (g_panel_w < g_panel_h || bb_w < bb_h) return;
+
+    uint32_t target_w = g_panel_w;
+    uint32_t target_h = g_panel_h;
+    if ((uint64_t)g_panel_w * bb_h >= (uint64_t)g_panel_h * bb_w) {
+        // Panel is wider than game (e.g. 20:9 phone): match game height 1:1, keep exact panel aspect
+        if (g_panel_h > bb_h) {
+            target_h = bb_h;
+            target_w = (uint32_t)(((uint64_t)bb_h * g_panel_w + g_panel_h / 2) / g_panel_h);
+            target_w = (target_w + 1u) & ~1u;
+        }
+    } else {
+        // Panel is taller/squarer than game (e.g. tablet): match game width 1:1, keep exact panel aspect
+        if (g_panel_w > bb_w) {
+            target_w = bb_w;
+            target_h = (uint32_t)(((uint64_t)bb_w * g_panel_h + g_panel_w / 2) / g_panel_w);
+            target_h = (target_h + 1u) & ~1u;
+        }
+    }
+    if (target_w > g_panel_w) target_w = g_panel_w;
+    if (target_h > g_panel_h) target_h = g_panel_h;
+    if (target_w < bb_w) target_w = std::min(bb_w, g_panel_w);
+    if (target_h < bb_h) target_h = std::min(bb_h, g_panel_h);
+
+    if (target_w != g_surf_geom_w || target_h != g_surf_geom_h) {
+        if (ANativeWindow_setBuffersGeometry(g_android_window, (int32_t)target_w, (int32_t)target_h, 0) == 0) {
+            g_surf_geom_w = target_w;
+            g_surf_geom_h = target_h;
+            g_surf_w_atom.store(target_w, std::memory_order_release);
+            g_surf_h_atom.store(target_h, std::memory_order_release);
+            LOGI("ANativeWindow buffer geometry -> %ux%u (bb=%ux%u panel=%ux%u)",
+                 target_w, target_h, bb_w, bb_h, g_panel_w, g_panel_h);
+            fprintf(stderr, "[vk-surf] setBuffersGeometry %ux%u (bb=%ux%u panel=%ux%u)\n",
+                    target_w, target_h, bb_w, bb_h, g_panel_w, g_panel_h);
             fflush(stderr);
         }
     }
+}
+
+static void sync_swapchain_surface_size(uint32_t bb_w, uint32_t bb_h) {
+    std::lock_guard<std::mutex> l(g_win_mu);
+    sync_swapchain_surface_size_locked(bb_w, bb_h);
 }
 
 extern "C" void dmc4_set_android_window(ANativeWindow *win) {
@@ -460,16 +491,47 @@ extern "C" void dmc4_set_android_window(ANativeWindow *win) {
         int32_t w = ANativeWindow_getWidth(win);
         int32_t h = ANativeWindow_getHeight(win);
         if (w > 0 && h > 0) {
-            if (!g_native_win_w || (uint32_t)w > g_native_win_w) g_native_win_w = (uint32_t)w;
-            if (!g_native_win_h || (uint32_t)h > g_native_win_h) g_native_win_h = (uint32_t)h;
-            g_win_w = (uint32_t)w;
-            g_win_h = (uint32_t)h;
-            android_set_screen_size((int)g_native_win_w, (int)g_native_win_h);
+            // Activity is sensorLandscape; normalize if Android sent a transient portrait size
+            uint32_t pw = (w >= h) ? (uint32_t)w : (uint32_t)h;
+            uint32_t ph = (w >= h) ? (uint32_t)h : (uint32_t)w;
+            g_panel_w = pw;
+            g_panel_h = ph;
+            g_surf_geom_w = pw;
+            g_surf_geom_h = ph;
+            g_surf_w_atom.store(pw, std::memory_order_release);
+            g_surf_h_atom.store(ph, std::memory_order_release);
+            android_set_screen_size((int)pw, (int)ph);
         }
+        if (g_bb_ready && g_bb_w > 0 && g_bb_h > 0)
+            sync_swapchain_surface_size_locked(g_bb_w, g_bb_h);
         apply_android_window_frame_rate(win, g_opt_fps_cap.load(std::memory_order_relaxed));
-        LOGI("ANativeWindow bound: %p (%ux%u native=%ux%u)", (void *)win, g_win_w, g_win_h, g_native_win_w, g_native_win_h);
+        LOGI("ANativeWindow bound: %p (panel=%ux%u surf=%ux%u)", (void *)win, g_panel_w, g_panel_h, g_surf_geom_w, g_surf_geom_h);
     } else {
         LOGI("ANativeWindow cleared");
+    }
+}
+
+extern "C" void dmc4_on_android_window_resized(ANativeWindow *win) {
+    if (!win) return;
+    std::lock_guard<std::mutex> l(g_win_mu);
+    if (win != g_android_window) return;
+    int32_t w = ANativeWindow_getWidth(win);
+    int32_t h = ANativeWindow_getHeight(win);
+    if (w <= 0 || h <= 0) return;
+    // Ignore echoes of our own setBuffersGeometry size; only react to real View/panel resizes
+    if ((uint32_t)w == g_surf_geom_w && (uint32_t)h == g_surf_geom_h) return;
+    if (w > h && ((uint32_t)w != g_panel_w || (uint32_t)h != g_panel_h)) {
+        g_panel_w = (uint32_t)w;
+        g_panel_h = (uint32_t)h;
+        android_set_screen_size(w, h);
+        if (g_bb_ready && g_bb_w > 0 && g_bb_h > 0) {
+            sync_swapchain_surface_size_locked(g_bb_w, g_bb_h);
+        } else {
+            g_surf_geom_w = g_panel_w;
+            g_surf_geom_h = g_panel_h;
+            g_surf_w_atom.store(g_panel_w, std::memory_order_release);
+            g_surf_h_atom.store(g_panel_h, std::memory_order_release);
+        }
     }
 }
 extern "C" float dmc4_get_live_fps(void) { return g_live_fps; }
@@ -481,13 +543,13 @@ namespace {
 static void wsi_get_window_size(void *hwnd, uint32_t *w, uint32_t *h) {
     (void)hwnd;
     std::lock_guard<std::mutex> l(g_win_mu);
-    if (g_android_window) {
-        int32_t aw = ANativeWindow_getWidth(g_android_window);
-        int32_t ah = ANativeWindow_getHeight(g_android_window);
-        if (aw > 0 && ah > 0) { g_win_w = (uint32_t)aw; g_win_h = (uint32_t)ah; }
+    if (g_surf_geom_w && g_surf_geom_h) {
+        if (w) *w = g_surf_geom_w;
+        if (h) *h = g_surf_geom_h;
+        return;
     }
-    if (w) *w = g_win_w;
-    if (h) *h = g_win_h;
+    if (w) *w = g_panel_w;
+    if (h) *h = g_panel_h;
 }
 static void *wsi_get_native_window(void *hwnd) {
     (void)hwnd;
@@ -506,7 +568,10 @@ static int wsi_is_minimized(void *hwnd) {
 }
 static void wsi_get_display(uint32_t *w, uint32_t *h, uint32_t *mhz) {
     uint32_t ww = 1920, hh = 1080;
-    wsi_get_window_size(nullptr, &ww, &hh);
+    {
+        std::lock_guard<std::mutex> l(g_win_mu);
+        if (g_panel_w > 0 && g_panel_h > 0) { ww = g_panel_w; hh = g_panel_h; }
+    }
     if (ww < 1920) ww = 1920;
     if (hh < 1080) hh = 1080;
     if (w) *w = ww;
@@ -937,21 +1002,20 @@ static void run_startup_prewarm(IDirect3DDevice9 *dev) {
     g_prewarm_active.store(0, std::memory_order_release);
 }
 
-// ---- Mobile-friendly & Standard PC Display Modes (360p / 480p / 540p .. 1080p) ----
+// ---- Mobile-friendly & Standard PC Display Modes (all w>=640, h>=480, w%8==0 for DMC4) ----
 struct ModeXY { uint32_t w, h; };
 static const ModeXY kStdModes[] = {
-    {640, 360},   // 360p 16:9 (ultra-cool / Mali-G57)
     {640, 480},   // 480p 4:3
-    {800, 600},
-    {854, 480},   // 480p 16:9 (Dimensity 6020 sweet spot)
+    {800, 600},   // 600p 4:3
+    {856, 480},   // 480p 16:9 (w%8==0, Dimensity 6020 ultra-fast)
     {960, 540},   // 540p 16:9 (44% less GPU work than 720p)
     {1024, 576},  // 576p 16:9
-    {1024, 768},
-    {1066, 600},  // 600p 16:9
+    {1024, 768},  // 768p 4:3
+    {1064, 600},  // 600p 16:9 (w%8==0)
     {1152, 648},  // 648p 16:9
     {1280, 720},  // 720p 16:9
     {1280, 800},
-    {1366, 768},
+    {1360, 768},
     {1600, 900},
     {1920, 1080}
 };
@@ -1414,6 +1478,7 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
                 if (pps[npp].BackBufferWidth && pps[npp].BackBufferHeight) {
                     g_bb_w = pps[npp].BackBufferWidth;
                     g_bb_h = pps[npp].BackBufferHeight;
+                    g_bb_ready = true;
                     if (w->cls == 'd' && m->vidx == 16)
                         sync_swapchain_surface_size(g_bb_w, g_bb_h);
                 }
@@ -1976,14 +2041,9 @@ uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
         orig_win = (BOOL)rd32(gpp + 32);
         pp_in(gpp, &pp);
         if (!pp.hDeviceWindow) pp.hDeviceWindow = (HWND)(uintptr_t)(hwnd ? hwnd : 1u);
-        int ow = g_opt_res_w.load(std::memory_order_relaxed);
-        int oh = g_opt_res_h.load(std::memory_order_relaxed);
-        if (ow >= 320 && oh >= 240) {
-            pp.BackBufferWidth  = (UINT)ow;
-            pp.BackBufferHeight = (UINT)oh;
-        }
         if (pp.BackBufferWidth && pp.BackBufferHeight) {
             g_bb_w = pp.BackBufferWidth; g_bb_h = pp.BackBufferHeight;
+            g_bb_ready = true;
             sync_swapchain_surface_size(g_bb_w, g_bb_h);
         }
         LOGI("CreateDevice %ux%u fmt=%u msaa=%u depth=%d/%u flags=0x%x",
@@ -2027,19 +2087,58 @@ uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     return (uint32_t)hr;
 }
 
+static inline bool compute_aspect_present_rect(RECT *out) {
+    if (g_opt_aspect_mode.load(std::memory_order_relaxed) != 0)
+        return false; // 1 = Stretch (Full Screen)
+    uint32_t sw = g_surf_w_atom.load(std::memory_order_acquire);
+    uint32_t sh = g_surf_h_atom.load(std::memory_order_acquire);
+    uint32_t bw = g_bb_w, bh = g_bb_h;
+    if (!sw || !sh || !bw || !bh) return false;
+    uint64_t lhs = (uint64_t)sw * bh;
+    uint64_t rhs = (uint64_t)bw * sh;
+    if (lhs == rhs) return false; // Exact aspect match -> full swapchain
+    uint32_t dw, dh, ox = 0, oy = 0;
+    if (lhs > rhs) {
+        // Panel/surface is wider than game (e.g. 20:9 phone with 16:9 game) -> centered pillarbox
+        dh = sh;
+        dw = (uint32_t)(((uint64_t)bw * sh + bh / 2) / bh);
+        if (dw > sw) dw = sw;
+        ox = (sw - dw) / 2u;
+    } else {
+        // Panel/surface is taller than game (e.g. tablet with 16:9 game) -> centered letterbox
+        dw = sw;
+        dh = (uint32_t)(((uint64_t)bh * sw + bw / 2) / bw);
+        if (dh > sh) dh = sh;
+        oy = (sh - dh) / 2u;
+    }
+    out->left   = (LONG)ox;
+    out->top    = (LONG)oy;
+    out->right  = (LONG)(ox + dw);
+    out->bottom = (LONG)(oy + dh);
+    return true;
+}
+
 uint32_t m_Present(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
+    const RECT *src = (const RECT *)gp(M(1));
+    const RECT *dst = (const RECT *)gp(M(2));
+    RECT fit_dst;
+    if (!dst && compute_aspect_present_rect(&fit_dst)) dst = &fit_dst;
     uint64_t t0 = fast_ticks();
-    HRESULT hr = d->Present((const RECT *)gp(M(1)), (const RECT *)gp(M(2)), (HWND)(uintptr_t)M(3), nullptr);
+    HRESULT hr = d->Present(src, dst, (HWND)(uintptr_t)M(3), nullptr);
     on_frame_presented(fast_ticks() - t0);
     return (uint32_t)hr;
 }
 uint32_t m_SwapPresent(CPU *c, ComObj *self, const ComMethod *m) {
     (void)m;
     auto *s = reinterpret_cast<IDirect3DSwapChain9 *>(reinterpret_cast<Wrap *>(self)->host);
+    const RECT *src = (const RECT *)gp(M(1));
+    const RECT *dst = (const RECT *)gp(M(2));
+    RECT fit_dst;
+    if (!dst && compute_aspect_present_rect(&fit_dst)) dst = &fit_dst;
     uint64_t t0 = fast_ticks();
-    HRESULT hr = s->Present((const RECT *)gp(M(1)), (const RECT *)gp(M(2)), (HWND)(uintptr_t)M(3), nullptr, M(5));
+    HRESULT hr = s->Present(src, dst, (HWND)(uintptr_t)M(3), nullptr, M(5));
     on_frame_presented(fast_ticks() - t0);
     return (uint32_t)hr;
 }
@@ -2659,6 +2758,9 @@ static bool write_dmc4_config_ini(const char *game_dir, int res_w, int res_h, bo
     return false;
 }
 
+void dmc4_set_aspect_mode(int mode) {
+    g_opt_aspect_mode.store((mode == 1) ? 1 : 0, std::memory_order_relaxed);
+}
 void dmc4_set_resolution_preset(int w, int h) {
     g_opt_res_w.store(w > 0 ? w : 0, std::memory_order_relaxed);
     g_opt_res_h.store(h > 0 ? h : 0, std::memory_order_relaxed);

@@ -25,6 +25,7 @@ void rt_set_thermal_mode(int mode);
 void android_pad_set_btn(uint16_t mask, int down);
 void android_pad_set_axes(uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 void dmc4_set_android_window(ANativeWindow *win);
+void dmc4_on_android_window_resized(ANativeWindow *win);
 float dmc4_get_live_fps(void);
 int64_t dmc4_get_present_count(void);
 int dmc4_handle_dirty_page_fault(void *fault_addr);
@@ -32,6 +33,7 @@ void dmc4_get_shader_progress(int *completed, int *total, int *compiled, int *is
 void dmc4_get_perf_snapshot(float out[12]);
 void dmc4_set_display_options(int fpsCap, int maxAniso, int mipBiasTenths, int asyncShaders);
 void dmc4_set_thermal_mode(int mode);
+void dmc4_set_aspect_mode(int mode);
 void dmc4_set_resolution_preset(int w, int h);
 void dmc4_apply_config_ini(const char *game_dir, int w, int h, int mali_boost);
 void dmc4_apply_pending_config_ini(const char *game_dir);
@@ -231,6 +233,12 @@ JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetTherma
     dmc4_set_thermal_mode((int)mode);
 }
 
+JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetAspectMode(
+    JNIEnv *env, jclass cls, jint mode) {
+    (void)env; (void)cls;
+    dmc4_set_aspect_mode((int)mode);
+}
+
 JNIEXPORT void JNICALL Java_com_dmc4vanilla_android_MainActivity_nativeSetResolutionPreset(
     JNIEnv *env, jclass cls, jint w, jint h, jboolean maliBoost) {
     (void)env; (void)cls;
@@ -364,6 +372,9 @@ static void on_app_cmd(struct android_app *app, int32_t cmd) {
             pthread_mutex_unlock(&g_boot_mu);
             try_boot_game();
         }
+        break;
+    case APP_CMD_WINDOW_RESIZED:
+        if (app->window) dmc4_on_android_window_resized(app->window);
         break;
     case APP_CMD_PAUSE:
     case APP_CMD_STOP:

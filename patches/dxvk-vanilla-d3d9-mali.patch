@@ -1670,6 +1670,41 @@
      /**
       * \brief Patches code using given info
       *
+--- a/src/dxvk/dxvk_swapchain_blitter.cpp
++++ b/src/dxvk/dxvk_swapchain_blitter.cpp
+@@ -45,12 +45,30 @@
+       m_hud->update();
+ 
+     // Fix up default present areas if necessary
++    VkExtent3D dstImgExtent = dstView->image()->info().extent;
+     if (!dstRect.extent.width || !dstRect.extent.height) {
+       dstRect.offset = { 0, 0 };
+       dstRect.extent = {
+-        dstView->image()->info().extent.width,
+-        dstView->image()->info().extent.height };
++        dstImgExtent.width,
++        dstImgExtent.height };
+     }
++#ifdef __ANDROID__
++    if (dstRect.offset.x < 0 || dstRect.offset.y < 0 ||
++        uint32_t(dstRect.offset.x) + dstRect.extent.width > dstImgExtent.width ||
++        uint32_t(dstRect.offset.y) + dstRect.extent.height > dstImgExtent.height) {
++      uint32_t rw = dstRect.extent.width ? dstRect.extent.width : dstImgExtent.width;
++      uint32_t rh = dstRect.extent.height ? dstRect.extent.height : dstImgExtent.height;
++      if (uint64_t(dstImgExtent.width) * rh > uint64_t(rw) * dstImgExtent.height) {
++        uint32_t w = uint32_t((uint64_t(rw) * dstImgExtent.height) / rh);
++        dstRect.offset = { int32_t((dstImgExtent.width - w) / 2u), 0 };
++        dstRect.extent = { w, dstImgExtent.height };
++      } else {
++        uint32_t h = uint32_t((uint64_t(rh) * dstImgExtent.width) / rw);
++        dstRect.offset = { 0, int32_t((dstImgExtent.height - h) / 2u) };
++        dstRect.extent = { dstImgExtent.width, h };
++      }
++    }
++#endif
+ 
+     if (!srcRect.extent.width || !srcRect.extent.height) {
+       srcRect.offset = { 0, 0 };
 --- a/subprojects/dxbc-spirv/ir/passes/ir_pass_cfg_cleanup.cpp
 +++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_cfg_cleanup.cpp
 @@ -1,3 +1,4 @@

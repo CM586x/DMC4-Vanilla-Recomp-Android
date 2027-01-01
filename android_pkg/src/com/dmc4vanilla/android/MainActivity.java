@@ -56,6 +56,7 @@ public class MainActivity extends NativeActivity {
     public static native void nativeSetDisplayOptions(int fpsCap, int maxAniso, int mipBiasTenths, boolean asyncShaders);
     public static native void nativeSetAudioVolume(float gain);
     public static native void nativeSetThermalMode(int mode);
+    public static native void nativeSetAspectMode(int mode);
     public static native void nativeSetResolutionPreset(int w, int h, boolean maliBoost);
     public static native String nativeGetGpuInfo();
     public static native void nativeSaveShaderCache();
@@ -77,7 +78,8 @@ public class MainActivity extends NativeActivity {
     private static final String KEY_SHOW_FPS_LEGACY = "show_fps";
     private static final String KEY_FPS_CAP = "fps_cap";              // 30, 40, 45, 50, 60, 120, 0(Max)
     private static final String KEY_THERMAL_MODE = "thermal_mode";    // 0=Cool, 1=Balanced, 2=Max Perf
-    private static final String KEY_RES_PRESET = "gfx_res_preset";    // 0=Auto, 1=360p, 2=480p, 3=540p, 4=600p, 5=720p, 6=1080p
+    private static final String KEY_RES_PRESET = "gfx_res_preset";    // 0=Auto, 1=480p, 2=540p, 3=576p, 4=648p, 5=720p, 6=1080p
+    private static final String KEY_ASPECT_MODE = "gfx_aspect_mode";  // 0=Fit (Original Aspect), 1=Stretch (Full Screen)
     private static final String KEY_ASYNC_SHADERS = "gfx_async_shaders";
     private static final String KEY_SHADER_HUD = "gfx_shader_hud";
     private static final String KEY_ANISO = "gfx_aniso";              // 0=Default, 1=Off, 4, 8, 16
@@ -104,9 +106,10 @@ public class MainActivity extends NativeActivity {
 
     private static final int[] FPS_VALUES = new int[] { 30, 40, 45, 50, 60, 120, 0 };
     private static final String[] FPS_LABELS = new String[] { "30", "40", "45", "50", "60", "120", "Max" };
-    private static final String[] RES_LABELS = new String[] { "Auto", "360p", "480p", "540p", "600p", "720p", "1080p" };
-    private static final int[] RES_W = new int[] { 0, 640, 854, 960, 1066, 1280, 1920 };
-    private static final int[] RES_H = new int[] { 0, 360, 480, 540,  600,  720, 1080 };
+    private static final String[] RES_LABELS = new String[] { "Auto", "480p", "540p", "576p", "648p", "720p", "1080p" };
+    private static final int[] RES_W = new int[] { 0, 856, 960, 1024, 1152, 1280, 1920 };
+    private static final int[] RES_H = new int[] { 0, 480, 540,  576,  648,  720, 1080 };
+    private static final String[] ASPECT_LABELS = new String[] { "Fit (Original 16:9)", "Stretch (Full Screen)" };
     private static final String[] THERMAL_LABELS = new String[] { "Cool (Low Heat)", "Balanced", "Max Perf" };
     private static final String[] CAM_MODE_LABELS = new String[] { "Right Stick", "Screen Drag (No RS)", "Stick + Drag" };
     private static final String[] HUD_LABELS = new String[] { "Off", "FPS", "Compact", "Full" };
@@ -152,6 +155,8 @@ public class MainActivity extends NativeActivity {
     // Tab 0: Performance controls
     private Button[] resBtns = new Button[RES_LABELS.length];
     private TextView resNoteText;
+    private Button[] aspectBtns = new Button[ASPECT_LABELS.length];
+    private TextView aspectNoteText;
     private Button[] fpsBtns = new Button[FPS_VALUES.length];
     private TextView fpsNoteText;
     private Button[] thermalBtns = new Button[THERMAL_LABELS.length];
@@ -205,7 +210,8 @@ public class MainActivity extends NativeActivity {
     private int hudPos = 0;            // 0=Top-Left, 1=Top-Center, 2=Top-Right
     private int fpsCap = 0;
     private int thermalMode = 1;       // 0=Cool, 1=Balanced, 2=Max Perf
-    private int resPreset = 0;         // 0=Auto, 1=360p, 2=480p, 3=540p, 4=600p, 5=720p, 6=1080p
+    private int resPreset = 0;         // 0=Auto, 1=480p, 2=540p, 3=576p, 4=648p, 5=720p, 6=1080p
+    private int aspectMode = 0;        // 0=Fit (Original Aspect), 1=Stretch (Full Screen)
     private boolean asyncShaders = true;
     private boolean showShaderHud = true;
     private int gfxAniso = 0;
@@ -410,6 +416,8 @@ public class MainActivity extends NativeActivity {
         if (thermalMode < 0 || thermalMode > 2) thermalMode = 1;
         resPreset = sp.getInt(KEY_RES_PRESET, 0);
         if (resPreset < 0 || resPreset >= RES_LABELS.length) resPreset = 0;
+        aspectMode = sp.getInt(KEY_ASPECT_MODE, 0);
+        if (aspectMode < 0 || aspectMode > 1) aspectMode = 0;
         asyncShaders = sp.getBoolean(KEY_ASYNC_SHADERS, true);
         showShaderHud = sp.getBoolean(KEY_SHADER_HUD, true);
         gfxAniso = sp.getInt(KEY_ANISO, 0);
@@ -524,6 +532,7 @@ public class MainActivity extends NativeActivity {
     private void pushAllNativeOptions() {
         try {
             nativeSetThermalMode(thermalMode);
+            nativeSetAspectMode(aspectMode);
             nativeSetResolutionPreset(RES_W[resPreset], RES_H[resPreset], false);
             nativeSetDisplayOptions(fpsCap, gfxAniso, gfxMipBias, asyncShaders);
             nativeSetAudioVolume(audioVolPct / 100f);
@@ -835,7 +844,7 @@ public class MainActivity extends NativeActivity {
         Button maliBoostBtn = makeSmallBtn("540p + Mali Boost (Max FPS)", 0xFF00695C);
         maliBoostBtn.setTypeface(Typeface.DEFAULT_BOLD);
         maliBoostBtn.setOnClickListener(v -> {
-            resPreset = 3; // 540p (960x540)
+            resPreset = 2; // 540p (960x540)
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_RES_PRESET, resPreset).apply();
             try { nativeSetResolutionPreset(960, 540, true); } catch (Throwable ignored) {}
             try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
@@ -855,6 +864,29 @@ public class MainActivity extends NativeActivity {
 
         resNoteText = makeSubNote("");
         page.addView(resNoteText);
+
+        // Display Aspect Ratio (Live: Fit Original vs Stretch Full Screen)
+        page.addView(makeSectionLabel("Display Aspect Ratio (Live)"));
+        LinearLayout aspectRow = new LinearLayout(this);
+        aspectRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < ASPECT_LABELS.length; i++) {
+            final int am = i;
+            Button b = makeSmallBtn(ASPECT_LABELS[i], COL_BTN_OFF);
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setOnClickListener(v -> {
+                aspectMode = am;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_ASPECT_MODE, aspectMode).apply();
+                try { nativeSetAspectMode(aspectMode); } catch (Throwable ignored) {}
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(6);
+            aspectBtns[i] = b;
+            aspectRow.addView(b, lp);
+        }
+        page.addView(aspectRow);
+        aspectNoteText = makeSubNote("");
+        page.addView(aspectNoteText);
 
         // FPS Limiter (30 / 40 / 45 / 50 / 60 / 120 / Max)
         page.addView(makeSectionLabel("FPS Limiter (Live · Precision Pacing)"));
@@ -1590,7 +1622,12 @@ public class MainActivity extends NativeActivity {
         for (int i = 0; i < RES_LABELS.length; i++) styleToggleBtn(resBtns[i], resPreset == i);
         if (resNoteText != null) {
             if (resPreset == 0) resNoteText.setText("Auto: Uses in-game PC Settings resolution. Pick 540p (960x540) for Dimensity 6020 / Mali-G57!");
-            else resNoteText.setText("Active preset: " + RES_W[resPreset] + "x" + RES_H[resPreset] + " (" + RES_LABELS[resPreset] + ") with HW DPU scaling. Restart to apply.");
+            else resNoteText.setText("Active preset: " + RES_W[resPreset] + "x" + RES_H[resPreset] + " (" + RES_LABELS[resPreset] + ") with aspect-safe HW DPU scaling. Restart to apply.");
+        }
+        for (int i = 0; i < ASPECT_LABELS.length; i++) styleToggleBtn(aspectBtns[i], aspectMode == i);
+        if (aspectNoteText != null) {
+            if (aspectMode == 0) aspectNoteText.setText("Fit: Exact 16:9 (or game aspect) centered with crisp black bars — zero stretch or distortion.");
+            else aspectNoteText.setText("Stretch: Fills the entire ultrawide screen edge-to-edge (slight horizontal stretch on 20:9 phones).");
         }
         for (int i = 0; i < FPS_VALUES.length; i++) styleToggleBtn(fpsBtns[i], fpsCap == FPS_VALUES[i]);
         if (fpsNoteText != null) {
