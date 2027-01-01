@@ -771,17 +771,17 @@ static PFN_Create9 load_dxvk_d3d9() {
 
     std::string cache_dir = std::string(rt_data_dir) + "/dxvk";
     mkdir(cache_dir.c_str(), 0755);
-    // One-time migration: drop stale VkPipelineCache built with legacy 6x-ALU float emulation
-    // while keeping dmc4_shaders.bin so startup prewarm immediately rebuilds lean native shaders.
-    std::string ver_marker = cache_dir + "/.vk_cache_v2_fastfloat";
+    // One-time migration: drop stale VkPipelineCache built without Mali SignedZeroInfNanPreserve32
+    // and NaN/Inf-safe SM3 rcp/rsq/nrm/pow/lit/exp guards; startup prewarm rebuilds clean PSOs.
+    std::string ver_marker = cache_dir + "/.vk_cache_v3_mali_float";
     struct stat vmst = {};
     if (stat(ver_marker.c_str(), &vmst) != 0) {
         unlink((cache_dir + "/vk_pipeline_cache.bin").c_str());
         if (FILE *mf = fopen(ver_marker.c_str(), "wb")) {
-            fputs("v2\n", mf);
+            fputs("v3\n", mf);
             fclose(mf);
         }
-        LOGI("Migrated vk_pipeline_cache.bin -> v2 (fast float emulation)");
+        LOGI("Migrated vk_pipeline_cache.bin -> v3 (Mali SignedZeroInfNanPreserve32 + NaN-safe SM3)");
     }
     setenv("DXVK_WSI_DRIVER", "Host", 1);
     setenv("DXVK_LOG_PATH", cache_dir.c_str(), 1);
