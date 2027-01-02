@@ -171,7 +171,7 @@ static std::atomic<uint32_t> g_scache_gen { 1 };
 
 static inline int map_sampler_idx(uint32_t s) {
     if (s < 16u) return (int)s;
-    if (s >= 256u && s < 260u) return 16 + (int)(s - 256u);
+    if (s >= 256u && s <= 260u) return 16 + (int)(s - 256u);
     return -1;
 }
 
@@ -182,11 +182,11 @@ struct D3D9StateCache {
     uint64_t vs_hash = 0, ps_hash = 0, decl_hash = 0;
     uint32_t rs[256];
     uint8_t  rs_valid[256];
-    uint32_t samp[20][16];
-    uint8_t  samp_valid[20][16];
+    uint32_t samp[21][16];
+    uint8_t  samp_valid[21][16];
     uint32_t tss[8][33];
     uint8_t  tss_valid[8][33];
-    uint32_t tex[20];
+    uint32_t tex[21];
     uint32_t vb[16], vb_off[16], vb_stride[16], vb_freq[16];
     uint8_t  vb_freq_valid[16];
     float    vs_c[256 * 4];
@@ -771,17 +771,26 @@ static PFN_Create9 load_dxvk_d3d9() {
 
     std::string cache_dir = std::string(rt_data_dir) + "/dxvk";
     mkdir(cache_dir.c_str(), 0755);
-    // One-time migration: drop stale VkPipelineCache built without Mali SignedZeroInfNanPreserve32
-    // and NaN/Inf-safe SM3 rcp/rsq/nrm/pow/lit/exp guards; startup prewarm rebuilds clean PSOs.
-    std::string ver_marker = cache_dir + "/.vk_cache_v3_mali_float";
+    // One-time migration: wipe stale VkPipelineCache AND DXVK on-disk IR/state caches
+    // (*.dxvk.lut, *.dxvk.bin, *.dxvk-cache) so pre-fix SM3 IR is never reused on either
+    // Adreno or Mali; keep dmc4_shader_bank.bin so startup prewarm rebuilds clean PSOs.
+    std::string ver_marker = cache_dir + "/.vk_cache_v4_hdr_fp16";
     struct stat vmst = {};
     if (stat(ver_marker.c_str(), &vmst) != 0) {
-        unlink((cache_dir + "/vk_pipeline_cache.bin").c_str());
+        if (DIR *dp = opendir(cache_dir.c_str())) {
+            while (struct dirent *de = readdir(dp)) {
+                if (de->d_name[0] == '.') continue;
+                if (strcmp(de->d_name, "dmc4_shader_bank.bin") == 0) continue;
+                std::string full = cache_dir + "/" + de->d_name;
+                unlink(full.c_str());
+            }
+            closedir(dp);
+        }
         if (FILE *mf = fopen(ver_marker.c_str(), "wb")) {
-            fputs("v3\n", mf);
+            fputs("v4\n", mf);
             fclose(mf);
         }
-        LOGI("Migrated vk_pipeline_cache.bin -> v3 (Mali SignedZeroInfNanPreserve32 + NaN-safe SM3)");
+        LOGI("Migrated DXVK pipeline + IR shader caches -> v4 (HDR FP16 output clamp + cancellation-free SM3)");
     }
     setenv("DXVK_WSI_DRIVER", "Host", 1);
     setenv("DXVK_LOG_PATH", cache_dir.c_str(), 1);
@@ -814,8 +823,8 @@ static PFN_Create9 load_dxvk_d3d9() {
              "d3d9.cachedWriteOnlyBuffers = True; "
              "d3d9.deviceLocalConstantBuffers = False; "
              "d3d9.floatEmulation = True; "
-             "d3d9.useFP16 = True; "
-             "d3d9.lenientClear = True; "
+             "d3d9.useFP16 = False; "
+             "d3d9.lenientClear = False; "
              "d3d9.countLosableResources = False; "
              "d3d9.deferSurfaceCreation = True; "
              "d3d9.presentInterval = 0; "
@@ -1044,6 +1053,7 @@ static void trigger_async_autosave() {
 extern "C" void dmc4_hook_tick(void);
 
 static void on_frame_presented(uint64_t pres_ticks) {
+    g_scache_gen.fetch_add(1u, std::memory_order_release);
     dmc4_hook_tick();
     g_tk_pres += pres_ticks;
     int64_t frame_num = ++g_present_count;
@@ -1521,8 +1531,14 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
     }
     if (w->cls == 'L' && m->vidx == 5)  // IDirect3DStateBlock9::Apply
         g_scache_gen.fetch_add(1u, std::memory_order_release);
-    if (w->cls == 'd' && (m->vidx == 83 || m->vidx == 84))
+    if (w->cls == 'd' && (m->vidx == 83 || m->vidx == 84)) {
         g_perf_draws++;
+        g_scache.sync();
+        g_scache.vb[0] = D3D9StateCache::INV;
+        g_scache.vb_off[0] = 0;
+        g_scache.vb_stride[0] = 0;
+        if (m->vidx == 84) g_scache.ib = D3D9StateCache::INV;
+    }
     for (int k = 0; k < nout; k++) wr32(out_guest[k], wrap(outs[k], out_cls[k]));
     if ((int32_t)r < 0 && r != 0x8876086Au && strcmp(m->name, "GetData") && strcmp(m->name, "TestCooperativeLevel")) {
         LOGE("[d3d9] %s failed: 0x%08x", m->name, r);
@@ -1777,6 +1793,7 @@ uint32_t m_SetVertexDeclaration(CPU *c, ComObj *self, const ComMethod *m) {
         g_scache.sync();
         if (g_scache.decl == g) return D3D_OK;
         g_scache.decl = g;
+        g_scache.fvf = D3D9StateCache::INV;
         g_scache.pso_dirty = true;
         g_scache.decl_hash = w ? w->shader_hash : 0;
     }

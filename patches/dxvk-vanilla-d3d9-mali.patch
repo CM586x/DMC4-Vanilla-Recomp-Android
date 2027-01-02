@@ -1032,7 +1032,7 @@
    Rc<DxvkBuffer> DxvkDevice::importBuffer(
      const DxvkBufferCreateInfo& createInfo,
      const DxvkBufferImportInfo& importInfo,
-@@ -1115,17 +1053,25 @@
+@@ -1115,19 +1053,27 @@
      if (m_features.vk11.storagePushConstant16 && m_features.vk12.storagePushConstant8)
        m_shaderOptions.flags.set(DxvkShaderCompileFlag::SupportsSubDwordPushData);
  
@@ -1061,7 +1061,10 @@
 +
 +    if (isPreAdreno8xx)
 +      m_shaderOptions.spirv.set(DxvkShaderSpirvFlag::AvoidPrivateNullInit);
-@@ -1188,8 +1134,8 @@
+ 
+     // Need to tag typed storage image loads with the format on some devices
+     auto r32Features = getFormatFeatures(VK_FORMAT_R32_SFLOAT).optimal
+@@ -1188,8 +1134,9 @@
       && !m_adapter->matchesDriver(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA))
        m_shaderOptions.flags.set(DxvkShaderCompileFlag::LowerConstantArrays);
  
@@ -1127,7 +1130,24 @@
  #include "dxvk_graphics.h"
  #include "dxvk_pipemanager.h"
  
-@@ -1453,9 +1464,6 @@
+@@ -915,8 +926,15 @@
+       info.sampleLocations = state.useSampleLocations();
+ 
+       for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
+-        if ((fsOutputMask & (1u << i)) && state.writesRenderTarget(i))
++        if ((fsOutputMask & (1u << i)) && state.writesRenderTarget(i)) {
+           info.rtSwizzles[i] = state.omSwizzle[i].mapping();
++          VkFormat fmt = state.rt.getColorFormat(i);
++          if (fmt == VK_FORMAT_R16_SFLOAT
++           || fmt == VK_FORMAT_R16G16_SFLOAT
++           || fmt == VK_FORMAT_R16G16B16A16_SFLOAT
++           || fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
++            info.fsFp16RtMask |= uint8_t(1u << i);
++        }
+       }
+     }
+ 
+@@ -1453,9 +1471,6 @@
        entry.first->second.pipeline = handle;
        entry.first->second.status.store(status);
  
@@ -1137,7 +1157,7 @@
        return handle;
      } else {
        // Pipeline already exists. Busy-wait until status becomes something
-@@ -1477,17 +1485,40 @@
+@@ -1477,17 +1492,40 @@
      auto vk = m_device->vkd();
      auto layout = m_layout.getLayout(DxvkPipelineLayoutType::Merged);
  
@@ -1183,7 +1203,7 @@
  
      VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
  
-@@ -1535,6 +1566,21 @@
+@@ -1535,6 +1573,21 @@
  
      VkPipeline pipeline = VK_NULL_HANDLE;
      VkPipelineCache vkCache = m_manager ? m_manager->getPipelineCache() : VK_NULL_HANDLE;
@@ -1299,15 +1319,16 @@
 +    AvoidPrivateNullInit        = 23u,
    };
  
-@@ -214,6 +217,7 @@
+@@ -214,6 +217,8 @@
      bool fsFlatShading   = false;
      bool sampleLocations = false;
      bool semanticIo      = false;
 +    bool hasBakedSpecConstants = false;
++    uint8_t fsFp16RtMask = 0u;
  
      VkPrimitiveTopology inputTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
  
-@@ -221,6 +225,7 @@
+@@ -221,6 +226,7 @@
      DxvkShaderIo prevStageOutputs = { };
  
      std::array<VkComponentMapping, MaxNumRenderTargets> rtSwizzles = { };
@@ -1315,7 +1336,7 @@
  
      bool eq(const DxvkShaderLinkage& other) const;
  
-@@ -320,6 +325,13 @@
+@@ -320,6 +326,13 @@
      virtual void compile() = 0;
  
      /**
@@ -1389,7 +1410,7 @@
      }
  
  
-@@ -2084,6 +2130,247 @@
+@@ -2084,6 +2130,330 @@
          ioPass.enableSampleInterpolation();
      }
  
@@ -1634,10 +1655,93 @@
 +      RemoveUnusedPass::runPass(irBuilder);
 +    }
 +
++    // Sanitize D3D9 fragment shader color outputs (oC0..oC7) so neither NaN nor
++    // +/-Inf (nor >65504 FP16 overflow into A16B16G16R16F HDR targets) can poison
++    // downstream BrightPass / AutoExposure / ToneMap / DFAA post-processing passes.
++    if (m_metadata.stage == VK_SHADER_STAGE_FRAGMENT_BIT
++     && m_metadata.flags.test(DxvkShaderFlag::SemanticIo)) {
++      using namespace dxbc_spv::ir;
++
++      uint8_t fp16Mask = linkage ? linkage->fsFp16RtMask : 0u;
++      small_vector<std::pair<SsaDef, uint32_t>, 8u> colorDcls;
++
++      for (auto iter = irBuilder.getDeclarations().first;
++                iter != irBuilder.getDeclarations().second; ++iter) {
++        if (iter->getOpCode() == OpCode::eDclOutput) {
++          uint32_t loc = uint32_t(iter->getOperand(iter->getFirstLiteralOperandIndex()));
++          if (loc < MaxNumRenderTargets)
++            colorDcls.emplace_back(iter->getDef(), loc);
++        }
++      }
++
++      for (auto [dclDef, loc] : colorDcls) {
++        bool isFp16Rt = (fp16Mask & (1u << loc)) != 0u;
++        small_vector<SsaDef, 16u> uses;
++        irBuilder.getUses(dclDef, uses);
++
++        for (auto u : uses) {
++          auto storeOp = irBuilder.getOp(u);
++          if (storeOp.getOpCode() != OpCode::eOutputStore)
++            continue;
++
++          SsaDef valDef = SsaDef(storeOp.getOperand(2u));
++          const auto& valOp = irBuilder.getOp(valDef);
++          BasicType valType = valOp.getType().getBaseType(0u);
++          ScalarType st = valType.getBaseType();
++          if (st != ScalarType::eF32 && st != ScalarType::eF16)
++            continue;
++
++          float lim = (st == ScalarType::eF16 || isFp16Rt) ? 65000.0f : 1.0e15f;
++
++          if (valOp.isConstant() && valType.isScalar()) {
++            float cv = 0.0f;
++            if (st == ScalarType::eF32)
++              cv = float(valOp.getOperand(0u));
++            else
++              cv = float(float16_t(valOp.getOperand(0u)));
++            if (cv == cv && cv >= -lim && cv <= lim)
++              continue;
++          }
++
++          auto makeTyped = [&] (float v) -> SsaDef {
++            return st == ScalarType::eF16
++              ? irBuilder.makeConstant(float16_t(v))
++              : irBuilder.makeConstant(v);
++          };
++
++          SsaDef zeroDef = makeTyped(0.0f);
++          SsaDef minDef  = makeTyped(-lim);
++          SsaDef maxDef  = makeTyped( lim);
++
++          auto sanitizeScalar = [&] (SsaDef s) -> SsaDef {
++            SsaDef notNan = irBuilder.addBefore(u, Op::FEq(ScalarType::eBool, s, s));
++            SsaDef noNan  = irBuilder.addBefore(u, Op::Select(st, notNan, s, zeroDef));
++            return irBuilder.addBefore(u, Op::FClamp(st, noNan, minDef, maxDef));
++          };
++
++          SsaDef newVal = { };
++          if (valType.isScalar()) {
++            newVal = sanitizeScalar(valDef);
++          } else {
++            Op ctor(OpCode::eCompositeConstruct, valType);
++            for (uint32_t ci = 0u; ci < valType.getVectorSize(); ci++) {
++              SsaDef elem = irBuilder.addBefore(u,
++                Op::CompositeExtract(st, valDef, irBuilder.makeConstant(ci)));
++              ctor.addOperand(sanitizeScalar(elem));
++            }
++            newVal = irBuilder.addBefore(u, std::move(ctor));
++          }
++
++          storeOp.setOperand(2u, newVal);
++          irBuilder.rewriteOp(u, std::move(storeOp));
++        }
++      }
++    }
++
      // Set up SPIR-V options. Only enable float controls if a sufficient subset
      // of features is supported; this avoids running into performance issues on
      // Nvidia where just enabling RTE on FP32 causes a ~20% performance drop.
-@@ -2091,7 +2378,7 @@
+@@ -2091,7 +2461,7 @@
      dxbc_spv::spirv::SpirvBuilder::Options options = { };
      options.includeDebugNames = !conservativeSpv;
      options.preferLogicalMemoryModel = conservativeSpv;
@@ -1646,7 +1750,7 @@
      options.nvRawAccessChains = m_info.options.spirv.test(DxvkShaderSpirvFlag::SupportsNvRawAccessChains);
      options.dualSourceBlending = linkage && linkage->fsDualSrcBlend;
  
-@@ -2210,6 +2497,28 @@
+@@ -2210,6 +2580,28 @@
      dxbc_spv::ir::Builder builder;
      m_baseIr->convertShader(builder);
  
@@ -1774,7 +1878,7 @@
    SsaDef mergeCase = { };
 --- a/src/dxvk/dxvk_shader.cpp
 +++ b/src/dxvk/dxvk_shader.cpp
-@@ -15,10 +15,14 @@
+@@ -15,10 +15,15 @@
  
  
    bool DxvkShaderLinkage::eq(const DxvkShaderLinkage& other) const {
@@ -1786,18 +1890,20 @@
 +           && fsFlatShading         == other.fsFlatShading
 +           && sampleLocations       == other.sampleLocations
 +           && semanticIo            == other.semanticIo
-+           && hasBakedSpecConstants == other.hasBakedSpecConstants;
++           && hasBakedSpecConstants == other.hasBakedSpecConstants
++           && fsFp16RtMask          == other.fsFp16RtMask;
 +
 +    if (eq && hasBakedSpecConstants)
 +      eq = bakedSpecConstants == other.bakedSpecConstants;
  
      if (eq) {
        eq = prevStageOutputs.getVarCount() == other.prevStageOutputs.getVarCount();
-@@ -44,6 +48,12 @@
+@@ -44,6 +49,13 @@
      hash.add(uint32_t(fsFlatShading));
      hash.add(uint32_t(sampleLocations));
      hash.add(uint32_t(semanticIo));
 +    hash.add(uint32_t(hasBakedSpecConstants));
++    hash.add(uint32_t(fsFp16RtMask));
 +
 +    if (hasBakedSpecConstants) {
 +      for (uint32_t v : bakedSpecConstants)
@@ -1808,7 +1914,7 @@
        hash.add(prevStageOutputs.getVar(i).hash());
 --- a/subprojects/dxbc-spirv/sm3/sm3_converter.cpp
 +++ b/subprojects/dxbc-spirv/sm3/sm3_converter.cpp
-@@ -474,12 +474,20 @@
+@@ -474,12 +474,21 @@
    auto scalarType = type.getBaseType();
    uint32_t vecSize = type.getVectorSize();
    auto lengthSquared = builder.add(emitFDot(scalarType, def, def));
@@ -1820,9 +1926,10 @@
 -    lengthInv = builder.add(ir::Op::FMin(scalarType, lengthInv,
 -      ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max())));
 +    // Guard against zero-length vectors so rsq(0) never generates Inf or 0*Inf NaN
++    const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
 +    auto zero = ir::makeTypedConstant(builder, scalarType, 0.0f);
 +    auto one  = ir::makeTypedConstant(builder, scalarType, 1.0f);
-+    auto fmax = ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max());
++    auto fmax = ir::makeTypedConstant(builder, scalarType, maxVal);
 +    auto isPos = builder.add(ir::Op::FGt(ir::ScalarType::eBool, lengthSquared, zero));
 +    auto safeLenSq = builder.add(ir::Op::Select(scalarType, isPos, lengthSquared, one));
 +    lengthInv = builder.add(ir::Op::FRsq(scalarType, safeLenSq));
@@ -1833,7 +1940,7 @@
    }
  
    return builder.add(emitFMul(type, def, broadcastScalar(builder, lengthInv, WriteMask((1u << vecSize) - 1u))));
-@@ -697,49 +705,70 @@
+@@ -697,49 +706,73 @@
      src.push_back(value);
    }
  
@@ -1860,14 +1967,14 @@
 -    dxbc_spv_unreachable();
 -    return ir::Op();
 -  } ();
--
--  auto resultDef = builder.add(std::move(result));
 +  if (m_options.fastFloatEmulation && (opCode == OpCode::eRcp || opCode == OpCode::eRsq || opCode == OpCode::eExp)) {
-+    auto zero = ir::makeTypedConstant(builder, scalarType, 0.0f);
-+    auto one  = ir::makeTypedConstant(builder, scalarType, 1.0f);
-+    auto fmax = ir::makeTypedConstant(builder, scalarType,  std::numeric_limits<float>::max());
-+    auto fmin = ir::makeTypedConstant(builder, scalarType, -std::numeric_limits<float>::max());
-+    auto expMax = ir::makeTypedConstant(builder, scalarType, 127.99f);
++    const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
++    const float expLim = (scalarType == ir::ScalarType::eMinF16) ? 15.0f    : 33.2f;
++    auto zero   = ir::makeTypedConstant(builder, scalarType, 0.0f);
++    auto one    = ir::makeTypedConstant(builder, scalarType, 1.0f);
++    auto fmax   = ir::makeTypedConstant(builder, scalarType,  maxVal);
++    auto fmin   = ir::makeTypedConstant(builder, scalarType, -maxVal);
++    auto expMax = ir::makeTypedConstant(builder, scalarType, expLim);
 +
 +    uint32_t count = vectorType.getVectorSize();
 +    util::small_vector<ir::SsaDef, 4u> comps;
@@ -1915,11 +2022,14 @@
 +        default: break;
 +      }
  
--  if (m_options.fastFloatEmulation) {
--    /* makeTypedConstant correctly handles the conversion to F16 if necessary. */
+-  auto resultDef = builder.add(std::move(result));
 +      dxbc_spv_unreachable();
 +      return ir::Op();
 +    } ();
+ 
+-  if (m_options.fastFloatEmulation) {
+-    /* makeTypedConstant correctly handles the conversion to F16 if necessary. */
++    resultDef = builder.add(std::move(result));
  
 -    switch (opCode) {
 -      case OpCode::eRcp:
@@ -1934,16 +2044,16 @@
 -        resultDef = builder.add(ir::Op::FMax(vectorType, resultDef,
 -          ir::makeTypedConstant(builder, vectorType, -std::numeric_limits<float>::max())));
 -        break;
-+    resultDef = builder.add(std::move(result));
- 
+-
 -      default: break;
 +    if (m_options.fastFloatEmulation && (opCode == OpCode::eLog || opCode == OpCode::eLogP)) {
++      const float logMin = (scalarType == ir::ScalarType::eMinF16) ? -1024.0f : -1.0e6f;
 +      resultDef = builder.add(ir::Op::FMax(vectorType, resultDef,
-+        ir::makeTypedConstant(builder, vectorType, -std::numeric_limits<float>::max())));
++        ir::makeTypedConstant(builder, vectorType, logMin)));
      }
    }
  
-@@ -810,7 +839,8 @@
+@@ -810,7 +843,8 @@
  
    /* power = clamp(src.w, -127.9961, 127.9961) */
    auto power = builder.add(ir::Op::FClamp(scalarType, srcW,
@@ -1953,7 +2063,7 @@
  
    auto zeroFConst = ir::makeTypedConstant(builder, scalarType, 0.0f);
    auto oneFConst = ir::makeTypedConstant(builder, scalarType, 1.0f);
-@@ -829,12 +859,16 @@
+@@ -829,12 +863,17 @@
  
    if (writeMask & ComponentBit::eZ) {
      /* dst.z = src.x > 0.0 && src.y > 0.0 ? pow(src.y, src.w) : 0.0 */
@@ -1968,13 +2078,99 @@
 +    auto safeY = builder.add(ir::Op::Select(scalarType, zTestY, srcY, oneFConst));
 +    auto dstZ = builder.add(ir::Op::FPow(scalarType, safeY, power));
 +    if (m_options.fastFloatEmulation) {
++      const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
 +      dstZ = builder.add(ir::Op::FMin(scalarType, dstZ,
-+        ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max())));
++        ir::makeTypedConstant(builder, scalarType, maxVal)));
 +    }
  
      components.push_back(builder.add(ir::Op::Select(scalarType, zTest, dstZ, zeroFConst)));
    }
-@@ -1568,12 +1602,20 @@
+@@ -1414,12 +1453,18 @@
+     auto src0 = loadSrcModified(builder, op, op.getSrc(0u), ComponentBit::eX, scalarType);
+ 
+     for (auto _ : writeMask) {
+-      auto value = builder.add(ir::Op::FExp2(scalarType, src0));
++      auto expArg = src0;
++      if (m_options.fastFloatEmulation) {
++        const float expLim = (scalarType == ir::ScalarType::eMinF16) ? 15.0f : 33.2f;
++        expArg = builder.add(ir::Op::FMin(scalarType, expArg,
++          ir::makeTypedConstant(builder, scalarType, expLim)));
++      }
++      auto value = builder.add(ir::Op::FExp2(scalarType, expArg));
+ 
+       if (m_options.fastFloatEmulation) {
+-        /* If FP16 is used, the constant will be rounded down accordingly */
++        const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
+         value = builder.add(ir::Op::FMin(scalarType, value,
+-          ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max())));
++          ir::makeTypedConstant(builder, scalarType, maxVal)));
+       }
+ 
+       components.push_back(value);
+@@ -1431,12 +1476,14 @@
+ 
+     /* dst.x = pow(2.0, floor(src0)) */
+     if (writeMask & ComponentBit::eX) {
+-      auto value = builder.add(ir::Op::FExp2(scalarType, builder.add(
+-        ir::Op::FRound(scalarType, src0, ir::RoundMode::eNegativeInf))));
++      auto floored = builder.add(ir::Op::FRound(scalarType, src0, ir::RoundMode::eNegativeInf));
++      if (m_options.fastFloatEmulation)
++        floored = builder.add(ir::Op::FMin(scalarType, floored, ir::makeTypedConstant(builder, scalarType, 33.0f)));
++      auto value = builder.add(ir::Op::FExp2(scalarType, floored));
+ 
+       if (m_options.fastFloatEmulation) {
+         value = builder.add(ir::Op::FMin(scalarType, value,
+-          ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max())));
++          ir::makeTypedConstant(builder, scalarType, 1.0e10f)));
+       }
+ 
+       components.push_back(value);
+@@ -1449,12 +1496,15 @@
+     /* dst.z = pow(2.0, src0) as partial precision */
+     if (writeMask & ComponentBit::eZ) {
+       auto input = builder.add(ir::Op::ConsumeAs(ir::ScalarType::eMinF16, src0));
++      if (m_options.fastFloatEmulation) {
++        input = builder.add(ir::Op::FMin(ir::ScalarType::eMinF16, input,
++          ir::makeTypedConstant(builder, ir::ScalarType::eMinF16, 15.0f)));
++      }
+       auto value = builder.add(ir::Op::FExp2(ir::ScalarType::eMinF16, input));
+ 
+       if (m_options.fastFloatEmulation) {
+-        /* If FP16 is used, the constant will be rounded down accordingly */
+         value = builder.add(ir::Op::FMin(ir::ScalarType::eMinF16, value,
+-          ir::makeTypedConstant(builder, ir::ScalarType::eMinF16, std::numeric_limits<float>::max())));
++          ir::makeTypedConstant(builder, ir::ScalarType::eMinF16, 32768.0f)));
+       }
+ 
+       components.push_back(builder.add(ir::Op::ConsumeAs(scalarType, value)));
+@@ -1484,10 +1534,22 @@
+ 
+   auto type = makeVectorType(scalarType, writeMask);
+ 
+-  /* dest = src0 * (src1 - src2) + src2 */
+-  auto result = builder.add(ir::Op::FSub(type, src1, src2));
+-  result = builder.add(emitFMul(type, src0, result));
+-  result = builder.add(ir::Op::FAdd(type, result, src2));
++  ir::SsaDef result = {};
++  if (m_options.fastFloatEmulation) {
++    /* dest = src0 * src1 + (1.0 - src0) * src2
++     * Eliminates catastrophic cancellation (and Inf - Inf = NaN) when src0 == 1.0
++     * and src2 is a huge HDR sky/sun radiance value (e.g. foliage against sun). */
++    auto one = makeTypedConstant(builder, type, 1.0f);
++    auto invSrc0 = builder.add(ir::Op::FSub(type, one, src0));
++    auto term1 = builder.add(emitFMul(type, src0, src1));
++    auto term2 = builder.add(emitFMul(type, invSrc0, src2));
++    result = builder.add(ir::Op::FAdd(type, term1, term2));
++  } else {
++    /* dest = src0 * (src1 - src2) + src2 */
++    result = builder.add(ir::Op::FSub(type, src1, src2));
++    result = builder.add(emitFMul(type, src0, result));
++    result = builder.add(ir::Op::FAdd(type, result, src2));
++  }
+ 
+   return storeDstModifiedPredicated(builder, op, dst, result);
+ }
+@@ -1568,22 +1630,32 @@
    auto xyz = loadSrcModified(builder, op, op.getSrc(0u),
      util::makeWriteMaskForComponents(3u), scalarType);
  
@@ -1986,9 +2182,10 @@
    if (m_options.fastFloatEmulation) {
 -    scale = builder.add(ir::Op::FMin(scalarType, scale,
 -      ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max())));
++    const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
 +    auto zero = ir::makeTypedConstant(builder, scalarType, 0.0f);
 +    auto one  = ir::makeTypedConstant(builder, scalarType, 1.0f);
-+    auto fmax = ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max());
++    auto fmax = ir::makeTypedConstant(builder, scalarType, maxVal);
 +    auto isPos = builder.add(ir::Op::FGt(ir::ScalarType::eBool, dot, zero));
 +    auto safeDot = builder.add(ir::Op::Select(scalarType, isPos, dot, one));
 +    scale = builder.add(ir::Op::FRsq(scalarType, safeDot));
@@ -1999,7 +2196,20 @@
    }
  
    auto src = loadSrcModified(builder, op, op.getSrc(0u), writeMask, scalarType);
-@@ -1635,13 +1677,25 @@
+   auto result = builder.add(emitFMul(vectorType, src, broadcastScalar(builder, scale, writeMask)));
+ 
+   if (m_options.fastFloatEmulation) {
++    const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
+     auto vectorType = ir::makeVectorType(scalarType, writeMask);
+     result = builder.add(ir::Op::FClamp(vectorType, result,
+-      ir::makeTypedConstant(builder, vectorType, -std::numeric_limits<float>::max()),
+-      ir::makeTypedConstant(builder, vectorType,  std::numeric_limits<float>::max())));
++      ir::makeTypedConstant(builder, vectorType, -maxVal),
++      ir::makeTypedConstant(builder, vectorType,  maxVal)));
+   }
+ 
+   return storeDstModifiedPredicated(builder, op, dst, result);
+@@ -1635,13 +1707,27 @@
    auto src1 = loadSrcModified(builder, op, op.getSrc(1u), ComponentBit::eX, scalarType);
  
    auto absSrc0 = builder.add(ir::Op::FAbs(scalarType, src0));
@@ -2012,10 +2222,12 @@
 -      builder.add(ir::Op::FNe(ir::ScalarType::eBool, src1, builder.makeConstantZero(scalarType))),
 -      val, makeTypedConstant(builder, scalarType, 1.0f)));
 +    // Guard abs(src0) == 0 so GLSL Pow(0, y) never triggers UB/NaN on mobile GPUs (Mali/Adreno),
-+    // clamp overflow to FLT_MAX, and preserve D3D9 edge cases: x^0 = 1, 0^(>0) = 0, 0^(<0) = FLT_MAX.
++    // clamp overflow to a finite ceiling that won't overflow subsequent multiplies, and preserve
++    // D3D9 edge cases: x^0 = 1, 0^(>0) = 0, 0^(<0) = maxVal.
++    const float maxVal = (scalarType == ir::ScalarType::eMinF16) ? 32768.0f : 1.0e10f;
 +    auto zero = ir::makeTypedConstant(builder, scalarType, 0.0f);
 +    auto one  = ir::makeTypedConstant(builder, scalarType, 1.0f);
-+    auto fmax = ir::makeTypedConstant(builder, scalarType, std::numeric_limits<float>::max());
++    auto fmax = ir::makeTypedConstant(builder, scalarType, maxVal);
 +    auto isZeroExp  = builder.add(ir::Op::FEq(ir::ScalarType::eBool, src1, zero));
 +    auto isZeroBase = builder.add(ir::Op::FEq(ir::ScalarType::eBool, absSrc0, zero));
 +    auto safeBase   = builder.add(ir::Op::Select(scalarType, isZeroBase, one, absSrc0));
@@ -2030,3 +2242,76 @@
    }
  
    auto vec = broadcastScalar(builder, val, writeMask);
+--- a/subprojects/dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp
++++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp
+@@ -1257,26 +1257,38 @@
+     m_builder.setCursor(entry->function);
+     m_builder.add(Op::Label());
+ 
+-    /* Apparently we're supposed to return -FLT_MAX in case
+-     * the input is 0, but propagate NaN. */
+-    SsaDef maxValue = [this, type] {
++    /* Return a large finite negative value for log2(0) instead of -FLT_MAX so
++     * subsequent multiplies (e.g. 1.5 * log2(0) in pow emulation) do not
++     * overflow to -Inf, and guard FLog2(0) to avoid GLSL.std.450 UB on mobile
++     * GPUs while still propagating NaN inputs. */
++    SsaDef minValue = [this, type] {
+       switch (type.getBaseType()) {
+-        case ir::ScalarType::eF16: return m_builder.makeConstant(float16_t::maxValue());
+-        case ir::ScalarType::eF32: return m_builder.makeConstant(std::numeric_limits<float>::max());
+-        case ir::ScalarType::eF64: return m_builder.makeConstant(std::numeric_limits<double>::max());
++        case ir::ScalarType::eF16: return m_builder.makeConstant(float16_t(-1024.0f));
++        case ir::ScalarType::eF32: return m_builder.makeConstant(-1.0e6f);
++        case ir::ScalarType::eF64: return m_builder.makeConstant(-1.0e6);
+         default:
+           dxbc_spv_unreachable();
+           return SsaDef();
+       }
+     } ();
+ 
+-    SsaDef minValue = m_builder.add(ir::Op::FNeg(type, maxValue));
++    SsaDef oneValue = [this, type] {
++      switch (type.getBaseType()) {
++        case ir::ScalarType::eF16: return m_builder.makeConstant(float16_t(1.0f));
++        case ir::ScalarType::eF32: return m_builder.makeConstant(1.0f);
++        case ir::ScalarType::eF64: return m_builder.makeConstant(1.0);
++        default:
++          dxbc_spv_unreachable();
++          return SsaDef();
++      }
++    } ();
+ 
+     SsaDef value = m_builder.add(Op::ParamLoad(type, entry->function, param));
+     value = m_builder.add(Op::FAbs(type, value));
+ 
+     SsaDef cond = m_builder.add(Op::FNe(ir::ScalarType::eBool, value, m_builder.makeConstantZero(type)));
+-    value = m_builder.add(Op::FLog2(type, value));
++    SsaDef safeValue = m_builder.add(Op::Select(type, cond, value, oneValue));
++    value = m_builder.add(Op::FLog2(type, safeValue));
+     value = m_builder.add(Op::Select(type, cond, value, minValue));
+ 
+     m_builder.add(Op::Return(type, value));
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -185,7 +185,7 @@
+ 
+     LutHeader header = { };
+     header.magic = { 'D', 'X', 'V', 'K' };
+-    header.versionString = DXVK_VERSION;
++    header.versionString = std::string(DXVK_VERSION) + "-dmc4v4";
+ 
+     if (!writeHeader(m_lutFile, header)) {
+       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
+@@ -206,9 +206,10 @@
+       return false;
+     }
+ 
+-    if (header.versionString != DXVK_VERSION) {
++    std::string expectedVersion = std::string(DXVK_VERSION) + "-dmc4v4";
++    if (header.versionString != expectedVersion) {
+       Logger::warn(str::format("Cache was created with DXVK version ", header.versionString,
+-        ", but current version is ", DXVK_VERSION, ". Discarding old cache."));
++        ", but current version is ", expectedVersion, ". Discarding old cache."));
+       return false;
+     }
+ 
